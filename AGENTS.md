@@ -32,7 +32,7 @@ For every new feature, bug fix, refactor, or improvement:
 2. **Implement & add/update tests** — keep Desktop and iOS in 100% parity where applicable.
 3. **Verify locally with strict eval against `origin/main`'s baseline** — run `scripts/pr-workflow.ps1 verify` (or `scripts/pr-workflow.sh verify`), which runs syntax checks, `scripts/ci-hygiene.cjs`, and `eval/run-eval.cjs --strict --baseline <origin/main baseline> --verify-pr-baseline eval/baseline.json`. All 8 CI Gate suites must pass and **no eval score may get worse** (`delta >= 0.00`, `maxDrop = 0`).
 4. **Ratchet baseline only upward** — if capability scores genuinely improved (never by memorizing or gaming `unseen_hygiene_holdout`), run `--update-baseline` and re-verify `--strict`.
-5. **Push branch & open a PR targeting `main`** — use `.github/pull_request_template.md`.
+5. **Push branch & open a PR targeting `main`** — `scripts/pr-workflow.ps1 push` / `scripts/pr-workflow.sh push` auto-opens the PR via `gh` (or prints the Compare URL if `gh` is unavailable). Use `.github/pull_request_template.md`.
 6. **Wait for green CIs before merging** — `Code & Unit Checks` and `Eval Gate (No Regressions)` in `.github/workflows/eval.yml` must pass with zero eval regressions. Human review is optional; merge once CIs are green.
 
 ## Security Rules
