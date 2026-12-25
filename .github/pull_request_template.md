@@ -1,6 +1,11 @@
 ## Summary
 <!-- Concise summary of what this PR changes and why. -->
 
+## Affected Apps
+- [ ] `apps/desktop` (Windows Electron)
+- [ ] `apps/ios` (iPhone 13–17 · Capacitor 7 + Swift + PWA)
+- [ ] Shared CI / Docs / Root config
+
 ## Scope / Type
 - [ ] `feat` — new feature
 - [ ] `fix` — bug fix
@@ -10,11 +15,11 @@
 
 ## Verification Checklist
 - [ ] Branched from up-to-date `main` (not committed directly to `main`)
-- [ ] `npm run check` (syntax checks) passes
-- [ ] `node scripts/ci-hygiene.cjs` passes (no secrets, local reports, or private recordings)
-- [ ] Strict eval passes against `origin/main` baseline (`maxDrop = 0`, zero regressions)
-- [ ] iOS (`polyglot_live_ios`) parity checked (or N/A explained below)
-- [ ] `unseen_hygiene_holdout` was NOT memorized or gamed; `eval/baseline.json` only moved upward (if changed)
+- [ ] `scripts/pr-workflow.ps1 verify` (or `.sh verify`) passes for both Desktop & iOS
+- [ ] `node scripts/ci-hygiene.mjs` passes (no secrets, local reports, or private recordings)
+- [ ] Strict eval passes against `origin/main` baselines (`maxDrop = 0`, zero regressions)
+- [ ] Desktop & iOS parity kept in sync (or N/A explained below)
+- [ ] `unseen_hygiene_holdout` was NOT memorized or gamed; `baseline.json` only moved upward (if changed)
 
 ## Eval Notes
-<!-- Optional: paste key metric deltas or live `--live` results here. CI will also post the automated scorecard comment below. -->
+<!-- Optional: paste key metric deltas or live `--live` results here. CI will also post the combined Desktop & iOS scorecard comment below. -->

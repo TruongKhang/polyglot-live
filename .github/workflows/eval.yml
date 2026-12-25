@@ -1,4 +1,4 @@
-name: Polyglot Live Desktop CI & Eval
+name: Polyglot Live CI & Eval
 
 on:
   push:
@@ -33,17 +33,23 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install runtime dependencies (ws)
-        run: npm install --omit=dev --no-audit --no-fund --no-package-lock
+      - name: Install Desktop runtime dependencies (ws)
+        run: npm --prefix apps/desktop install --omit=dev --no-audit --no-fund --no-package-lock
 
-      - name: Run syntax checks
-        run: npm run check
+      - name: Run syntax & JSON checks (Desktop + iOS + Root)
+        run: |
+          node apps/desktop/scripts/check.cjs
+          node apps/ios/scripts/check.mjs
+          node --check scripts/ci-hygiene.mjs
 
       - name: Run repo hygiene & secret scan
-        run: node scripts/ci-hygiene.cjs
+        run: node scripts/ci-hygiene.mjs
 
-      - name: Run unit test suite
-        run: npm test
+      - name: Run Desktop unit test suite
+        run: npm --prefix apps/desktop test
+
+      - name: Run iOS unit test suite
+        run: npm --prefix apps/ios run test:unit
 
   eval-gate:
     name: Eval Gate (No Regressions)
@@ -60,51 +66,67 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install runtime dependencies (ws)
-        run: npm install --omit=dev --no-audit --no-fund --no-package-lock
+      - name: Install Desktop runtime dependencies (ws)
+        run: npm --prefix apps/desktop install --omit=dev --no-audit --no-fund --no-package-lock
 
-      - name: Extract base branch eval baseline
-        id: base-baseline
+      - name: Extract base branch eval baselines
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_REF="${{ github.base_ref }}"
             git fetch origin "$BASE_REF" --depth=1 || true
-            if git show "origin/${BASE_REF}:eval/baseline.json" > /tmp/base-baseline.json 2>/dev/null; then
-              echo "Loaded base baseline from origin/${BASE_REF}:eval/baseline.json"
+            if git show "origin/${BASE_REF}:apps/desktop/eval/baseline.json" > /tmp/desktop-base-baseline.json 2>/dev/null; then
+              echo "Loaded Desktop base baseline from origin/${BASE_REF}:apps/desktop/eval/baseline.json"
+            elif git show "origin/${BASE_REF}:eval/baseline.json" > /tmp/desktop-base-baseline.json 2>/dev/null; then
+              echo "Loaded Desktop base baseline from origin/${BASE_REF}:eval/baseline.json"
             else
-              echo "No baseline on origin/${BASE_REF}; using PR eval/baseline.json"
-              cp eval/baseline.json /tmp/base-baseline.json
+              cp apps/desktop/eval/baseline.json /tmp/desktop-base-baseline.json
+            fi
+            if git show "origin/${BASE_REF}:apps/ios/eval/baseline.json" > /tmp/ios-base-baseline.json 2>/dev/null; then
+              echo "Loaded iOS base baseline from origin/${BASE_REF}:apps/ios/eval/baseline.json"
+            else
+              cp apps/ios/eval/baseline.json /tmp/ios-base-baseline.json
             fi
           else
-            cp eval/baseline.json /tmp/base-baseline.json
+            cp apps/desktop/eval/baseline.json /tmp/desktop-base-baseline.json
+            cp apps/ios/eval/baseline.json /tmp/ios-base-baseline.json
           fi
 
-      - name: Run strict non-regression eval gate
+      - name: Run Desktop strict non-regression eval gate
+        id: desktop-eval
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node eval/run-eval.cjs --strict --baseline /tmp/base-baseline.json --verify-pr-baseline eval/baseline.json
-          else
-            node eval/run-eval.cjs --strict --baseline eval/baseline.json
-          fi
+          node apps/desktop/eval/run-eval.cjs --strict --baseline /tmp/desktop-base-baseline.json --verify-pr-baseline apps/desktop/eval/baseline.json
 
-      - name: Publish scorecard to job summary
+      - name: Run iOS strict non-regression eval gate
+        id: ios-eval
         if: always()
         run: |
-          if [ -f eval/latest-report.md ]; then
-            cat eval/latest-report.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          node apps/ios/eval/run-eval.mjs --strict --baseline /tmp/ios-base-baseline.json --verify-pr-baseline apps/ios/eval/baseline.json
+
+      - name: Publish combined scorecards to job summary
+        if: always()
+        run: |
+          for f in apps/desktop/eval/latest-report.md apps/ios/eval/latest-report.md; do
+            if [ -f "$f" ]; then
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "---" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       - name: Upload evaluation artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: polyglot-desktop-eval-report
+          name: polyglot-eval-reports
           path: |
-            eval/latest-report.md
-            eval/latest-report.json
+            apps/desktop/eval/latest-report.md
+            apps/desktop/eval/latest-report.json
+            apps/ios/eval/latest-report.md
+            apps/ios/eval/latest-report.json
           if-no-files-found: warn
 
-      - name: Post or update PR eval scorecard comment
+      - name: Post or update combined PR eval scorecard comment
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v7
         with:
@@ -112,25 +134,35 @@ jobs:
             const fs = require('node:fs');
             const marker = '<!-- polyglot-eval-scorecard -->';
             const baseRef = context.payload.pull_request?.base?.ref || 'main';
-            let passed = false;
-            let reportMd = '_Evaluation report was not generated (check workflow logs)._';
-            if (fs.existsSync('eval/latest-report.json')) {
-              const report = JSON.parse(fs.readFileSync('eval/latest-report.json', 'utf8'));
-              passed = report.comparison ? Boolean(report.comparison.passed) : Boolean(report.passed);
-            }
-            if (fs.existsSync('eval/latest-report.md')) {
-              reportMd = fs.readFileSync('eval/latest-report.md', 'utf8').trim();
-            }
-            const header = passed
-              ? `## ✅ Eval Gate PASSED — No Score Regressions vs \`${baseRef}\``
+            const readReport = (jsonPath, mdPath) => {
+              let passed = false;
+              let md = `_Report not generated for \`${jsonPath}\`._`;
+              if (fs.existsSync(jsonPath)) {
+                const r = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+                passed = r.comparison ? Boolean(r.comparison.passed) : Boolean(r.passed);
+              }
+              if (fs.existsSync(mdPath)) {
+                md = fs.readFileSync(mdPath, 'utf8').trim();
+              }
+              return { passed, md };
+            };
+            const desktop = readReport('apps/desktop/eval/latest-report.json', 'apps/desktop/eval/latest-report.md');
+            const ios = readReport('apps/ios/eval/latest-report.json', 'apps/ios/eval/latest-report.md');
+            const allPassed = desktop.passed && ios.passed;
+            const header = allPassed
+              ? `## ✅ Eval Gate PASSED (Desktop & iOS) — No Score Regressions vs \`${baseRef}\``
               : `## ❌ Eval Gate FAILED — Regression or Check Failure`;
             const body = [
               marker,
               header,
               '',
-              reportMd,
+              desktop.md,
               '',
-              `_Enforced policy: strict zero-regression (\`maxDrop = 0\`) against \`origin/${baseRef}:eval/baseline.json\` + baseline ratchet integrity._`,
+              '---',
+              '',
+              ios.md,
+              '',
+              `_Enforced policy: strict zero-regression (\`maxDrop = 0\`) against \`origin/${baseRef}\` baselines + ratchet integrity._`,
             ].join('\n');
 
             const { data: comments } = await github.rest.issues.listComments({

@@ -1,14 +1,16 @@
-'use strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
-const fs = require('node:fs');
-const path = require('node:path');
-const { execFileSync } = require('node:child_process');
-
-const root = path.resolve(__dirname, '..');
+const root = path.resolve(import.meta.dirname, '..');
 
 let trackedFiles = [];
 try {
-  const out = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const out = execFileSync('git', ['ls-files', '-z'], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   trackedFiles = out.split('\0').filter(Boolean);
 } catch (err) {
   console.error('CI hygiene check failed: unable to list tracked git files.');
@@ -16,10 +18,10 @@ try {
   process.exit(1);
 }
 
-const forbiddenExact = new Set([
-  'eval/latest-report.json',
-  'eval/latest-report.md',
-  'eval/local-tracks.json',
+const forbiddenBaseNames = new Set([
+  'latest-report.json',
+  'latest-report.md',
+  'local-tracks.json',
   '.env',
   '.env.local',
   'settings.json',
@@ -27,7 +29,8 @@ const forbiddenExact = new Set([
 
 const forbiddenExtRe = /\.(pem|p12|mobileprovision|m4a)$/i;
 const rootPrivateTranscriptRe = /^Scrum.*-script\.txt$/i;
-const binaryExtRe = /\.(png|wav|m4a|mp3|ico|svg|jpg|jpeg|pdf|zip|exe|woff2?|ttf|otf)$/i;
+const testDirRe = /(^|\/)test\//;
+const binaryExtRe = /\.(png|wav|m4a|mp3|ico|svg|jpg|jpeg|pdf|zip|ipa|exe|woff2?|ttf|otf)$/i;
 const secretPatterns = [
   { name: 'Google API key', regex: /AIzaSy[0-9A-Za-z_-]{20,}/ },
   { name: 'Groq API key', regex: /gsk_[0-9A-Za-z]{20,}/ },
@@ -38,10 +41,8 @@ const violations = [];
 
 for (const relRaw of trackedFiles) {
   const rel = relRaw.replace(/\\/g, '/');
-  if (
-    forbiddenExact.has(rel)
-    || (forbiddenExact.has(path.posix.basename(rel)) && (rel.endsWith('/.env') || rel.endsWith('/.env.local') || rel.endsWith('/settings.json')))
-  ) {
+  const base = path.posix.basename(rel);
+  if (forbiddenBaseNames.has(base)) {
     violations.push(`Forbidden tracked file: ${rel}`);
     continue;
   }
@@ -53,7 +54,7 @@ for (const relRaw of trackedFiles) {
     violations.push(`Forbidden private transcript tracked: ${rel}`);
     continue;
   }
-  if (rel.startsWith('test/') || binaryExtRe.test(rel)) {
+  if (testDirRe.test(rel) || binaryExtRe.test(rel)) {
     continue;
   }
   const fullPath = path.join(root, rel);

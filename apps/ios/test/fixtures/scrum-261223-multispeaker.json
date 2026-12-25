@@ -1,0 +1,55 @@
+{
+  "sourceFile": "Scrum 261223 - audio.m4a",
+  "sourceQaTrack": "07-scrum-room-korean.wav",
+  "sampleRate": 16000,
+  "channels": 1,
+  "durationSec": 10.2,
+  "expectedSpeakers": 3,
+  "transcriptHint": "예시가 적혀져 있어 가지고 지금 프로젝트를 진행하면서 어 저는 솔직히 말씀드리면",
+  "silenceRangeSec": [
+    0,
+    1.5
+  ],
+  "silenceRms": 0.001855,
+  "speakers": [
+    {
+      "id": "ENG_A",
+      "sourceQaRangeSec": [
+        2.6,
+        5.1
+      ],
+      "rangeSec": [
+        1.5,
+        4
+      ],
+      "rms": 0.014942,
+      "transcript": "예시가 적혀져 있어 가지고"
+    },
+    {
+      "id": "ENG_B",
+      "sourceQaRangeSec": [
+        14.8,
+        17.3
+      ],
+      "rangeSec": [
+        4.6,
+        7.1
+      ],
+      "rms": 0.009276,
+      "transcript": "지금 프로젝트를 진행하면서"
+    },
+    {
+      "id": "ENG_C",
+      "sourceQaRangeSec": [
+        32.2,
+        34.7
+      ],
+      "rangeSec": [
+        7.7,
+        10.2
+      ],
+      "rms": 0.014196,
+      "transcript": "어 저는 솔직히 말씀드리면"
+    }
+  ]
+}

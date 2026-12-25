@@ -1,25 +1,38 @@
-# AGENTS.md — Polyglot Live Desktop
+# AGENTS.md — Polyglot Live Monorepo
 
-Workspace instructions for Antigravity and coding agents working in this repository.
+Workspace instructions for Antigravity and coding agents working in this monorepo.
 
 ## Project Summary
-- **Polyglot Live Desktop** (`com.polyglotlive.desktop`): Electron desktop application providing real-time multilingual speech-to-text captions, Gemini translation, offline 2-stage audio refinement, multi-level summarization, and Google Drive sync.
-- Keep feature behavior, DSP, hygiene filters, and evaluation benchmarks in **100% parity** with the iOS repo (`polyglot_live_ios`).
+- **Polyglot Live** (`BUSL-1.1`, open-core): single monorepo housing both clients in feature, DSP, hygiene, and eval parity:
+  - `apps/desktop/` — **Windows Electron app** (`com.polyglotlive.desktop`): real-time multilingual captions, Gemini translation, offline 2-stage audio refinement, multi-level summarization, Google Drive sync, NSIS installer.
+  - `apps/ios/` — **iOS app** (`com.polyglotlive.ios`): Capacitor 7 (SPM) + native Swift (`AVAudioSession`, Keychain, `ASWebAuthenticationSession`) + Safari PWA fallback targeting **iPhone 13–17** (`iOS 15.0+`).
 
-## Core Commands (Windows PowerShell)
-- Syntax check:
-  ```powershell
+## Repository Layout
+- `apps/desktop/` — Electron `src/`, `test/`, `eval/`, `docs/`, `build/`, `scripts/`, `package.json`.
+- `apps/ios/` — Capacitor/PWA `www/`, native Xcode `ios/`, `test/`, `eval/`, `docs/`, `scripts/`, `capacitor.config.json`, `package.json`.
+- `scripts/` — unified `ci-hygiene.mjs`, `pr-workflow.ps1`, and `pr-workflow.sh`.
+- `.github/workflows/` — `eval.yml` (Desktop + iOS strict CI & eval) and `build-ios-ipa.yml` (path-filtered unsigned `.ipa` build on `macos-latest`).
+- Root `LICENSE` (`BUSL-1.1`), `COMMERCIAL_LICENSE.md`, `README.md`, `CONTRIBUTING.md`, `package.json`, `pnpm-workspace.yaml`.
+
+## Core Commands (From Monorepo Root)
+- Syntax & JSON checks (Desktop + iOS + Root):
+  ```bash
   npm run check
   ```
-- Full test suite:
-  ```powershell
-  npm test
+- Repo hygiene & secret scan:
+  ```bash
+  npm run hygiene
   ```
-- Strict zero-regression evaluation (`maxDrop = 0`):
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\run-eval.ps1 --strict --verify-pr-baseline eval/baseline.json
+- Full test suites:
+  ```bash
+  npm run test:desktop
+  npm run test:ios
   ```
-- PR workflow helper:
+- Strict zero-regression evaluations (`maxDrop = 0`):
+  ```bash
+  npm run eval:strict
+  ```
+- PR workflow helper (Windows PowerShell):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 start feat/my-change
   powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 verify
@@ -29,13 +42,23 @@ Workspace instructions for Antigravity and coding agents working in this reposit
 ## Feature & PR Workflow (Mandatory)
 For every new feature, bug fix, refactor, or improvement:
 1. **Branch from up-to-date `main`** — never commit features directly to `main`. Use prefixes: `feat/<slug>`, `fix/<slug>`, `perf/<slug>`, `eval/<slug>`, `chore/<slug>`.
-2. **Implement & add/update tests** — keep Desktop and iOS in 100% parity where applicable.
-3. **Verify locally with strict eval against `origin/main`'s baseline** — run `scripts/pr-workflow.ps1 verify` (or `scripts/pr-workflow.sh verify`), which runs syntax checks, `scripts/ci-hygiene.cjs`, and `eval/run-eval.cjs --strict --baseline <origin/main baseline> --verify-pr-baseline eval/baseline.json`. All 8 CI Gate suites must pass and **no eval score may get worse** (`delta >= 0.00`, `maxDrop = 0`).
-4. **Ratchet baseline only upward** — if capability scores genuinely improved (never by memorizing or gaming `unseen_hygiene_holdout`), run `--update-baseline` and re-verify `--strict`.
-5. **Push branch & open a PR targeting `main`** — `scripts/pr-workflow.ps1 push` / `scripts/pr-workflow.sh push` auto-opens the PR via `gh` (or prints the Compare URL if `gh` is unavailable). Use `.github/pull_request_template.md`.
-6. **Wait for green CIs before merging** — `Code & Unit Checks` and `Eval Gate (No Regressions)` in `.github/workflows/eval.yml` must pass with zero eval regressions. Human review is optional; merge once CIs are green.
+2. **Implement & add/update tests** — keep `apps/desktop` and `apps/ios` in 100% parity where applicable.
+3. **Verify locally with strict eval against `origin/main`'s baselines** — run `scripts/pr-workflow.ps1 verify` (or `.sh verify`). All 8 CI Gate suites on **both** apps must pass and **no eval score may get worse** (`delta >= 0.00`, `maxDrop = 0`).
+4. **Ratchet baselines only upward** — if capability scores genuinely improved (never by memorizing or gaming `unseen_hygiene_holdout`), run `--update-baseline` and re-verify `--strict`.
+5. **Push branch & open a PR targeting `main`** — `scripts/pr-workflow.ps1 push` / `.sh push` auto-opens the PR via `gh` (or prints the Compare URL if `gh` is unavailable). Use `.github/pull_request_template.md`.
+6. **Wait for green CIs before merging** — `Code & Unit Checks` and `Eval Gate (No Regressions)` must pass. Human review is optional; squash-merge once green (auto-deletes head branch).
+
+## iOS Build & Signing Notes
+- Signing uses a **free Apple ID (Personal Team)** — no paid \$99/year Apple Developer Program required.
+- Before opening `apps/ios/ios/App/App.xcodeproj` in Xcode:
+  ```bash
+  cd apps/ios
+  npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
+  npx cap sync ios
+  ```
+- Free Personal Team installs expire every **7 days**; re-run from Xcode without deleting the app to preserve Keychain keys and IndexedDB history.
 
 ## Security Rules
 - **Never** commit, log, decrypt, print, or expose plaintext API keys, `encryptedKeys`, or `settings.json` contents.
-- **Never** commit private recordings (`*.m4a`, root `*.wav`/`*.mp3`, `Scrum*-script.txt`), `eval/local-tracks.json`, `eval/latest-report.json`, or `eval/latest-report.md`.
+- **Never** commit private recordings (`*.m4a`, root `*.wav`/`*.mp3`, `Scrum*-script.txt`), `local-tracks.json`, `latest-report.json`, or `latest-report.md`.
 - `--live` evaluation strictly reads `process.env.GEMINI_API_KEY`.

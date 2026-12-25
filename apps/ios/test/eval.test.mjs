@@ -1,11 +1,10 @@
-'use strict';
-
-const { test } = require('node:test');
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const { EventEmitter } = require('node:events');
-const {
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import {
   computeCer,
   scoreCer,
   scoreLinear,
@@ -19,18 +18,18 @@ const {
   computeWeightedScore,
   compareAgainstBaseline,
   validateBaselineRatchet,
-} = require('../eval/scoring.cjs');
-const { HALLUCINATION_CASES, HOLDOUT_HYGIENE_CASES, BLIP_CASES, TIMESTAMP_CASES, discoverLiveTracks } = require('../eval/cases.cjs');
-const { TRACK_REFERENCES } = require('../eval/references.cjs');
-const {
+} from '../eval/scoring.mjs';
+import { HALLUCINATION_CASES, HOLDOUT_HYGIENE_CASES, BLIP_CASES, TIMESTAMP_CASES, discoverLiveTracks } from '../eval/cases.mjs';
+import { TRACK_REFERENCES } from '../eval/references.mjs';
+import {
   evaluateLiveStreamTrack,
   evaluateOfflineTrack,
   evaluateTranslationQuality,
   evaluateSummaryQuality,
   evaluateLiveTrack,
-} = require('../eval/live-eval.cjs');
+} from '../eval/live-eval.mjs';
 
-const ROOT_DIR = path.resolve(__dirname, '..');
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('eval scoring computes continuous metrics, CER, chrF, turn F1, timestamp MAE, and prefix churn', () => {
   assert.equal(computeCer('안녕하세요!', '안녕하세요'), 0);
@@ -157,7 +156,6 @@ test('cases include 28 regression + 24 unseen holdout cases and gold TRACK_REFER
 test('live-eval evaluators score live streaming, offline 2-stage, translation judge, and 3-level summary fact recall', async () => {
   const track = discoverLiveTracks(ROOT_DIR).find(t => t.id === 'scrum-261223-multispeaker');
 
-  // 1. Mock WebSocket for evaluateLiveStreamTrack
   class MockLiveSocket extends EventEmitter {
     constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; queueMicrotask(() => this.emit('open')); }
     send(raw) {
@@ -189,7 +187,6 @@ test('live-eval evaluators score live streaming, offline 2-stage, translation ju
   assert.equal(streamRes.skipped, false);
   assert.ok(streamRes.streamScore > 40);
 
-  // 2. Mock offline + translation judge + 3-level summary fact judge
   const offlineRes = await evaluateOfflineTrack({
     track,
     key: 'mock-key',
@@ -403,15 +400,15 @@ test('validateBaselineRatchet allows unchanged/upward baselines and rejects tamp
 });
 
 test('PR workflow files and strict CI eval configuration are present and wired correctly', () => {
-  const workflow = fs.readFileSync(path.join(ROOT_DIR, '.github/workflows/eval.yml'), 'utf8');
+  const repoRoot = fs.existsSync(path.join(ROOT_DIR, '.github')) ? ROOT_DIR : path.resolve(ROOT_DIR, '..', '..');
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github/workflows/eval.yml'), 'utf8');
   for (const snippet of [
     'Code & Unit Checks',
     'Eval Gate (No Regressions)',
     '--strict',
     '--baseline',
     '--verify-pr-baseline',
-    'scripts/ci-hygiene.cjs',
-    'npm install --omit=dev',
+    'scripts/ci-hygiene.mjs',
     '<!-- polyglot-eval-scorecard -->',
   ]) {
     assert.ok(workflow.includes(snippet), `expected .github/workflows/eval.yml to contain ${snippet}`);
@@ -420,10 +417,10 @@ test('PR workflow files and strict CI eval configuration are present and wired c
     '.github/pull_request_template.md',
     'AGENTS.md',
     'CONTRIBUTING.md',
-    'scripts/ci-hygiene.cjs',
+    'scripts/ci-hygiene.mjs',
     'scripts/pr-workflow.ps1',
     'scripts/pr-workflow.sh',
   ]) {
-    assert.ok(fs.existsSync(path.join(ROOT_DIR, rel)), `missing required workflow file: ${rel}`);
+    assert.ok(fs.existsSync(path.join(repoRoot, rel)), `missing required workflow file: ${rel}`);
   }
 });

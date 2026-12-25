@@ -1,16 +1,12 @@
-'use strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { webcrypto } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const vm = require('node:vm');
-const { EventEmitter } = require('node:events');
-const { execFileSync } = require('node:child_process');
-
-const ROOT_DIR = path.resolve(__dirname, '..');
-const {
+import {
   DEFAULT_GEMINI_MODEL,
-  DEFAULT_POLISH_MODEL,
   ModelHealthTracker,
   computeStablePrefix,
   filterNonSpeechTranscript,
@@ -24,19 +20,20 @@ const {
   transcribeAudioOffline,
   summarizeConversation,
   exportTranscript,
-} = require('../src/core.cjs');
-const { SpeechSession } = require('../src/speech.cjs');
-const { encodeWav, VadSegmenter } = require('../src/vad.cjs');
-const PolyglotAudioDSP = require('../src/ui/audio-dsp.js');
-const { HistoryStore } = require('../src/history.cjs');
-const { AudioStore, SessionAudioRecorder } = require('../src/audio-store.cjs');
-const {
+} from '../www/js/core.js';
+import { SpeechSession } from '../www/js/speech.js';
+import { encodeWav, VadSegmenter } from '../www/js/vad.js';
+import { PcmGateCore } from '../www/js/audio-worklet.js';
+import * as PolyglotAudioDSP from '../www/js/audio-dsp.js';
+import { HistoryStore } from '../www/js/history.js';
+import { AudioStore, SessionAudioRecorder } from '../www/js/audio-store.js';
+import { EncryptedKeyStore } from '../www/js/security.js';
+import {
   generatePkcePair,
   deriveIosRedirectUri,
-  GoogleDriveClient,
   DriveSyncManager,
-} = require('../src/drive-sync.cjs');
-const {
+} from '../www/js/drive-sync.js';
+import {
   scoreLinear,
   computeHallucinationF1,
   computeWeightedScore,
@@ -44,14 +41,17 @@ const {
   validateBaselineRatchet,
   formatConsoleTable,
   formatMarkdownReport,
-} = require('./scoring.cjs');
-const {
+} from './scoring.mjs';
+import {
   HALLUCINATION_CASES,
   HOLDOUT_HYGIENE_CASES,
   BLIP_CASES,
   TIMESTAMP_CASES,
-} = require('./cases.cjs');
-const { runLiveAudioEval } = require('./live-eval.cjs');
+} from './cases.mjs';
+import { runLiveAudioEval } from './live-eval.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
 
 function parseArgs(argv) {
   const opts = {
@@ -98,48 +98,39 @@ function parseArgs(argv) {
 
 function ratioScore(checks) {
   if (!checks.length) return 0;
-  const passed = checks.filter(Boolean).length;
-  return Number(((passed / checks.length) * 100).toFixed(2));
+  return Number(((checks.filter(Boolean).length / checks.length) * 100).toFixed(2));
 }
 
 function loadWavFixture(relPath) {
   const buf = fs.readFileSync(path.join(ROOT_DIR, relPath));
-  const sr = buf.readUInt32LE(24);
-  const dataLen = buf.readUInt32LE(40);
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const sr = dv.getUint32(24, true);
+  const dataLen = dv.getUint32(40, true);
   const samples = new Float32Array(Math.floor(dataLen / 2));
   for (let i = 0; i < samples.length; i++) {
-    samples[i] = buf.readInt16LE(44 + i * 2) / 32768;
+    samples[i] = dv.getInt16(44 + i * 2, true) / 32768;
   }
   return { sampleRate: sr, samples };
 }
 
 function runWorkletOnFloat32(noiseMode, inputSamples, sr = 16000) {
-  let Processor;
-  const output = [];
-  const ctx = {
-    AudioWorkletProcessor: class {
-      constructor() { this.port = { postMessage: d => output.push(d) }; }
-    },
-    registerProcessor: (_name, impl) => { Processor = impl; },
-    Int16Array,
-    Math,
-    sampleRate: sr,
-  };
-  vm.runInNewContext(fs.readFileSync(path.join(ROOT_DIR, 'src/ui/audio-worklet.js'), 'utf8'), ctx);
-  const capture = new Processor();
-  capture.port.onmessage({ data: { type: 'config', noiseMode } });
+  const core = new PcmGateCore({ sampleRate: sr, noiseMode });
+  const blocks = [];
   const gains = [];
   for (let o = 0; o < inputSamples.length; o += 1024) {
-    capture.process([[inputSamples.subarray(o, Math.min(inputSamples.length, o + 1024))]]);
-    gains.push(capture.ffCurrentGain ?? capture.currentGain ?? 1);
+    const out = core.process(inputSamples.subarray(o, Math.min(inputSamples.length, o + 1024)));
+    for (const pkt of out) {
+      if (pkt?.audio) blocks.push(new Int16Array(pkt.audio));
+    }
+    gains.push(core.ffCurrentGain ?? core.currentGain ?? 1);
   }
-  capture.port.onmessage({ data: 'flush' });
-  const chunks = output.filter(p => p.audio).map(p => new Int16Array(p.audio));
-  const total = chunks.reduce((s, a) => s + a.length, 0);
+  const tail = core.flush();
+  if (tail?.audio) blocks.push(new Int16Array(tail.audio));
+  const total = blocks.reduce((s, a) => s + a.length, 0);
   const pcm = new Int16Array(total);
   let pos = 0;
-  for (const c of chunks) { pcm.set(c, pos); pos += c.length; }
-  return { pcm, capture, gains };
+  for (const b of blocks) { pcm.set(b, pos); pos += b.length; }
+  return { pcm, core, gains };
 }
 
 function int16SliceRms(samples, startSec, endSec, sr = 16000) {
@@ -165,10 +156,11 @@ function peakAbsInt16(samples, start = 0, end = samples.length) {
 function runVadOnInt16(samples, sr = 16000) {
   const utterances = [];
   const vad = new VadSegmenter({ sampleRate: sr, onUtterance: u => utterances.push(u) });
-  const buf = Buffer.allocUnsafe(samples.length * 2);
-  for (let i = 0; i < samples.length; i++) buf.writeInt16LE(samples[i], i * 2);
-  for (let o = 0; o < buf.byteLength; o += 2048) {
-    vad.push(buf.subarray(o, Math.min(buf.byteLength, o + 2048)));
+  const bytes = new Uint8Array(samples.length * 2);
+  const dv = new DataView(bytes.buffer);
+  for (let i = 0; i < samples.length; i++) dv.setInt16(i * 2, samples[i], true);
+  for (let o = 0; o < bytes.byteLength; o += 2048) {
+    vad.push(bytes.subarray(o, Math.min(bytes.byteLength, o + 2048)));
   }
   vad.flush();
   return utterances;
@@ -202,7 +194,6 @@ async function evalAudioDspFarField() {
   const [sp0, sp1] = ffMeta.speechRangeSec;
 
   const checks = [];
-  // Gate 1: Natural room boost & 3-speaker balance
   const vfNat = runWorkletOnFloat32('voice-focus', ff.samples, sr);
   const rawNat = runWorkletOnFloat32('raw-dialogue', ff.samples, sr);
   const ffNat = runWorkletOnFloat32('far-field', ff.samples, sr);
@@ -223,7 +214,6 @@ async function evalAudioDspFarField() {
   }
   checks.push(speakersOk);
 
-  // Gate 2: Low-SNR (-10 dB) & 6-tap reverb
   const lowSnr = new Float32Array(realSil.length + activeSpeech.length);
   lowSnr.set(realSil, 0);
   for (let i = 0; i < activeSpeech.length; i++) lowSnr[realSil.length + i] = realSil[i % realSil.length] + activeSpeech[i] * 0.316;
@@ -244,7 +234,6 @@ async function evalAudioDspFarField() {
   const revFf = runWorkletOnFloat32('far-field', rev, sr);
   checks.push(int16SliceRms(revFf.pcm, 2.0, rev.length / sr, sr) >= int16SliceRms(revRaw.pcm, 2.0, rev.length / sr, sr) * 4.0);
 
-  // Gate 3: Near -> Far handoff
   const ho = new Float32Array(Math.floor(7.9 * sr));
   ho.set(realSil, 0);
   for (let i = 0; i < 2 * sr; i++) ho[2 * sr + i] = Math.max(-0.9, Math.min(0.9, activeSpeech[i] * 12));
@@ -255,7 +244,6 @@ async function evalAudioDspFarField() {
   const handoffGainX = Number((int16SliceRms(hoFf.pcm, 4.4, 7.9, sr) / Math.max(1e-6, int16SliceRms(hoRaw.pcm, 4.4, 7.9, sr))).toFixed(2));
   checks.push(handoffGainX >= 5.0 && int16SliceRms(hoFf.pcm, 4.4, 7.9, sr) >= 0.04);
 
-  // Gate 4: Office silence, HVAC hum, keyboard/mouse clicks
   const silLen = Math.floor(2 * sr);
   const realSil6 = new Float32Array(silLen * 3);
   for (let r = 0; r < 3; r++) realSil6.set(ff.samples.subarray(0, silLen), r * silLen);
@@ -273,7 +261,6 @@ async function evalAudioDspFarField() {
   const falseUtterances = runVadOnInt16(silOut.pcm, sr).length + runVadOnInt16(humOut.pcm, sr).length + runVadOnInt16(clkFf.pcm, sr).length;
   checks.push(falseUtterances === 0 && int16SliceRms(silOut.pcm, 0.5, 5.5, sr) < 0.003);
 
-  // Gate 5: Short 350ms distant reply
   const reply = ff.samples.subarray(Math.floor(2.6 * sr), Math.floor(2.95 * sr));
   const scene = new Float32Array(realSil.length + reply.length + sr);
   scene.set(realSil, 0); scene.set(reply, realSil.length); scene.set(realSil.subarray(0, sr), realSil.length + reply.length);
@@ -281,7 +268,6 @@ async function evalAudioDspFarField() {
   const repFf = runWorkletOnFloat32('far-field', scene, sr);
   checks.push(int16SliceRms(repFf.pcm, 2.0, 2.35, sr) >= int16SliceRms(repRaw.pcm, 2.0, 2.35, sr) * 3.0 && runVadOnInt16(repFf.pcm, sr).length >= 1);
 
-  // Gate 6: Close burst soft-limiter + harmonic fidelity + DSP constraints check
   const burstLen = Math.round(sr * 0.5);
   const combined = new Float32Array(ff.samples.length + burstLen);
   for (let i = 0; i < ff.samples.length; i++) combined[i] = ff.samples[i] * 0.125;
@@ -296,12 +282,11 @@ async function evalAudioDspFarField() {
   const ffConstraints = PolyglotAudioDSP.getMediaConstraints('default', 'far-field');
   checks.push(ffConstraints.noiseSuppression === false && ffConstraints.autoGainControl === true);
 
-  const score = ratioScore(checks);
   return {
     id: 'audio_dsp_farfield',
     name: 'Audio DSP & Far-Field',
     weight: 0.15,
-    score,
+    score: ratioScore(checks),
     passed: checks.every(Boolean),
     summary: `6/6 gates · nat=${naturalGainX}x lowSNR=${lowSnrGainX}x ho=${handoffGainX}x false=${falseUtterances} corr=${harmonicCorr}`,
     metrics: { naturalGainX, lowSnrGainX, handoffGainX, falseUtterances, harmonicCorr, checksPassed: checks.filter(Boolean).length, checksTotal: checks.length },
@@ -331,22 +316,18 @@ async function evalSttHygiene() {
   let blipChecksPassed = 0;
   for (const bc of BLIP_CASES) {
     const kept = dropOfflineHallucinationBlips(bc.segments).map(s => s.text);
-    const match = JSON.stringify(kept) === JSON.stringify(bc.expectKeepTexts);
-    if (match) blipChecksPassed++;
+    if (JSON.stringify(kept) === JSON.stringify(bc.expectKeepTexts)) blipChecksPassed++;
   }
 
   const f1Stats = computeHallucinationF1(outcomes);
   const exactPassed = outcomes.filter(o => o.ok).length;
   const totalCases = outcomes.length + BLIP_CASES.length;
-  const score = Number((((exactPassed + blipChecksPassed) / totalCases) * 100).toFixed(2));
-  const passed = exactPassed === outcomes.length && blipChecksPassed === BLIP_CASES.length;
-
   return {
     id: 'stt_hygiene',
     name: 'STT Hygiene & Anti-Halluc.',
     weight: 0.15,
-    score,
-    passed,
+    score: Number((((exactPassed + blipChecksPassed) / totalCases) * 100).toFixed(2)),
+    passed: exactPassed === outcomes.length && blipChecksPassed === BLIP_CASES.length,
     summary: `F1=${(f1Stats.f1 * 100).toFixed(1)}% · ${exactPassed}/${outcomes.length} cases · ${blipChecksPassed}/${BLIP_CASES.length} blip`,
     metrics: { precision: f1Stats.precision, recall: f1Stats.recall, f1: f1Stats.f1, exactPassed, caseCount: outcomes.length, blipChecksPassed, blipCount: BLIP_CASES.length },
   };
@@ -354,7 +335,6 @@ async function evalSttHygiene() {
 
 async function evalLivePipeline() {
   const checks = [];
-  // 1. LocalAgreement-2 + negation reset
   checks.push(computeStablePrefix('I went to the park yesterday', 'I went to the park today', 2) === 'I went to');
   const speech = new SpeechSession({ source: 'ko', target: 'en', liveInterval: 0 }, { gemini: 'eval-key' }, () => {});
   try {
@@ -367,7 +347,6 @@ async function evalLivePipeline() {
     const locked = speech.activeParagraph.liveStablePrefix === 'I actually really';
     speech.handleQueueEvent({ type: 'translation', id: 'live-1', target: 'en', text: 'I actually did not like desserts at all', done: false });
     checks.push(locked && speech.activeParagraph.liveStablePrefix === '');
-    // Cross-chunk bleed guard
     speech.recentWindow.push({ id: 'c1', original: '짧은 문장이에요', translation: 'This is a short chunk translation.', target: 'en' });
     checks.push(speech.applyRefinement('c1', 'This is a short chunk translation. Extra leaked sentence from next chunk that must be rejected.', 'en') === false);
     checks.push(speech.applyRefinement('c1', 'This is a refined short chunk.', 'en') === true);
@@ -375,11 +354,9 @@ async function evalLivePipeline() {
     speech.dispose();
   }
 
-  // 2. Korean connective clause splitting & abbreviation protection
   const koSplit = findLiveSentenceSplit('요새 뭔가 근데 약간 나는 조금 다들 주사 맞아 가지고 그러는 거긴 하지만 그래도 한 번씩 사람들 많은 데 가면 아직 이래도 되나 싶어');
   checks.push(Boolean(koSplit) && findLiveSentenceSplit('Dr. Kim went to Mt. Hallasan at 3.5 km away.') === null);
 
-  // 3. ModelHealthTracker failover on 429 & 404
   const tracker = new ModelHealthTracker({ cooldownMs: 45000 });
   const t0 = 100000;
   tracker.markFailure('gemini-3.5-flash-lite', { status: 429 }, t0);
@@ -434,7 +411,6 @@ async function evalLivePipeline() {
     q.dispose();
   }
 
-  // 5. Gemini Live language swap reconnects socket with updated languageCodes
   const sockets = [];
   class MockSocket extends EventEmitter {
     constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; this.sent = []; sockets.push(this); queueMicrotask(() => this.emit('open')); }
@@ -451,12 +427,11 @@ async function evalLivePipeline() {
     liveSession.dispose();
   }
 
-  const score = ratioScore(checks);
   return {
     id: 'live_pipeline',
     name: 'Live Streaming Pipeline',
     weight: 0.15,
-    score,
+    score: ratioScore(checks),
     passed: checks.every(Boolean),
     summary: `${checks.filter(Boolean).length}/${checks.length} checks (agreement, bleed, failover, swap)`,
     metrics: { checksPassed: checks.filter(Boolean).length, checksTotal: checks.length },
@@ -465,24 +440,19 @@ async function evalLivePipeline() {
 
 async function evalOfflineRefinement() {
   const checks = [];
-  // 1. Default 75s chunking on 183s WAV
-  const pcm183 = Buffer.alloc(16000 * 183 * 2);
-  const defChunks = splitWavIntoChunks(encodeWav(pcm183, 16000, 1));
-  checks.push(defChunks.length >= 2);
+  const pcm183 = new Uint8Array(16000 * 183 * 2);
+  checks.push(splitWavIntoChunks(encodeWav(pcm183, 16000, 1)).length >= 2);
 
-  // 2. Real Scrum WAV intact in single chunk
   const realWav = fs.readFileSync(path.join(ROOT_DIR, 'test/fixtures/scrum-261223-farfield.wav'));
   const realChunks = splitWavIntoChunks(realWav);
   checks.push(realChunks.length === 1 && realChunks[0].durationSec > 9 && realChunks[0].durationSec < 10);
 
-  // 3. Timestamp repair & JSON recovery cases
   for (const tc of TIMESTAMP_CASES) {
     const parsed = parseOfflineTranscriptResponse(tc.raw, tc.fallbackLanguage, tc.offsetSec, tc.maxChunkDurationSec);
     checks.push(tc.checks.every(fn => fn(parsed)));
   }
 
-  // 4. Two-stage offline refinement (strict speaker separation, blip removal, TimeoutError fallback, contextual translation)
-  const chunkA = { bytes: encodeWav(Buffer.alloc(3200), 16000, 1), startSec: 0, durationSec: 70, mimeType: 'audio/wav' };
+  const chunkA = { bytes: encodeWav(new Uint8Array(3200), 16000, 1), startSec: 0, durationSec: 70, mimeType: 'audio/wav' };
   const calls = [];
   const progress = [];
   const res = await transcribeAudioOffline({
@@ -528,13 +498,9 @@ async function evalOfflineRefinement() {
     && progress.at(-1).percent === 100,
   );
 
-  // 5. Same-language source===target skips Stage 2
   let sameCalls = 0;
   const sameRes = await transcribeAudioOffline({
-    chunks: [chunkA],
-    source: 'en',
-    target: 'en',
-    key: 'eval-key',
+    chunks: [chunkA], source: 'en', target: 'en', key: 'eval-key',
     fetchImpl: async () => {
       sameCalls++;
       return new Response(JSON.stringify({
@@ -544,12 +510,11 @@ async function evalOfflineRefinement() {
   });
   checks.push(sameCalls === 1 && sameRes.segments[0].translation === 'Hello.');
 
-  const score = ratioScore(checks);
   return {
     id: 'offline_refinement',
     name: 'Offline Refinement (2-Stage)',
     weight: 0.15,
-    score,
+    score: ratioScore(checks),
     passed: checks.every(Boolean),
     summary: `${checks.filter(Boolean).length}/${checks.length} checks (75s split, MMSS fix, 2-stage, skip)`,
     metrics: { checksPassed: checks.filter(Boolean).length, checksTotal: checks.length },
@@ -563,17 +528,11 @@ async function evalSummarization() {
     { id: 's2', speaker: 1, language: 'ko', start: 11, end: 20, text: '다음 주에 배포합니다.', translation: 'We will deploy next week.' },
   ];
 
-  // 1. TimeoutError skips duplicate model immediately and falls back
   const timeoutModels = [];
   const sumTimeout = await summarizeConversation({
-    segments: segs,
-    source: 'ko',
-    target: 'en',
-    level: 'standard',
-    model: 'gemini-3.8-flash',
-    fallbackModels: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
-    key: 'eval-key',
-    retryDelayMs: 5,
+    segments: segs, source: 'ko', target: 'en', level: 'standard',
+    model: 'gemini-3.8-flash', fallbackModels: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+    key: 'eval-key', retryDelayMs: 5,
     fetchImpl: async url => {
       const m = /models\/([^:]+):generateContent/.exec(String(url));
       timeoutModels.push(decodeURIComponent(m?.[1] || ''));
@@ -585,7 +544,6 @@ async function evalSummarization() {
   });
   checks.push(timeoutModels.join(',') === 'gemini-3.8-flash,gemini-3.5-flash-lite' && sumTimeout.status === 'ready');
 
-  // 2. Exhausted TimeoutError produces friendly message
   let friendlyErr = '';
   try {
     await summarizeConversation({
@@ -595,7 +553,6 @@ async function evalSummarization() {
   } catch (e) { friendlyErr = e.message; }
   checks.push(/took too long/i.test(friendlyErr));
 
-  // 3. Brief level strips sections & openQuestions
   const sumBrief = await summarizeConversation({
     segments: segs, source: 'ko', target: 'en', level: 'brief', key: 'eval-key',
     fetchImpl: async () => new Response(JSON.stringify({
@@ -604,7 +561,6 @@ async function evalSummarization() {
   });
   checks.push(sumBrief.level === 'brief' && sumBrief.sections.length === 0 && sumBrief.openQuestions.length === 0);
 
-  // 4. Map-reduce chunking on long transcript
   let mapReduceCalls = 0;
   const longSegs = Array.from({ length: 12 }, (_, i) => ({ id: `l${i}`, speaker: i % 2, language: 'en', start: i * 10, end: i * 10 + 9, text: 'X'.repeat(120), translation: 'Y'.repeat(120) }));
   const sumLong = await summarizeConversation({
@@ -618,12 +574,11 @@ async function evalSummarization() {
   });
   checks.push(mapReduceCalls >= 3 && sumLong.status === 'ready');
 
-  const score = ratioScore(checks);
   return {
     id: 'summarization',
     name: 'Multi-Level Summarization',
     weight: 0.10,
-    score,
+    score: ratioScore(checks),
     passed: checks.every(Boolean),
     summary: `${checks.filter(Boolean).length}/${checks.length} checks (brief/std/detailed, map-reduce, timeout fallback)`,
     metrics: { checksPassed: checks.filter(Boolean).length, checksTotal: checks.length, mapReduceCalls },
@@ -631,172 +586,193 @@ async function evalSummarization() {
 }
 
 async function evalHistoryStorageExport() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polyglot-eval-hist-'));
   const checks = [];
-  try {
-    const recDir = path.join(dir, 'recordings');
-    const histFile = path.join(dir, 'history.json');
-    const audioStore = new AudioStore(recDir);
-    const removed = [];
-    const store = new HistoryStore(histFile, 2, { onRemove: id => { removed.push(id); audioStore.remove(id); } });
+  const audioStore = new AudioStore();
+  const removed = [];
+  let backing = [];
+  const store = new HistoryStore({
+    storage: {
+      async loadAll() { return backing.map(x => structuredClone(x)); },
+      async saveAll(items) { backing = items.map(x => structuredClone(x)); },
+    },
+    maxEntries: 2,
+    onRemove: async id => { removed.push(id); await audioStore.delete(id); },
+  });
 
-    const rec = new SessionAudioRecorder(recDir, 16000, 1);
-    rec.append(Buffer.alloc(16000 * 2));
-    const meta = audioStore.attachTempFile('conv-e1', rec.finalize());
-    checks.push(Boolean(meta && meta.durationSec === 1));
+  const rec = new SessionAudioRecorder(16000, 1);
+  rec.append(new Uint8Array(16000 * 2));
+  const fin = rec.finalize();
+  const meta = await audioStore.save('conv-e1', fin.bytes, fin);
+  checks.push(Boolean(meta && meta.durationSec === 1));
 
-    store.save({
-      id: 'conv-e1', title: 'Eval Meeting', endedAt: '2026-12-25T10:00:00.000Z', duration: 1,
-      source: 'ko', target: 'en', audio: meta,
-      segments: [{ id: 's1', text: '원본 문장', translation: 'Original line', speaker: 0, language: 'ko', start: 0, end: 1 }],
-      summary: { status: 'ready', level: 'standard', overview: 'Original summary.' },
-    });
+  await store.save({
+    id: 'conv-e1', title: 'Eval Meeting', endedAt: '2026-12-25T10:00:00.000Z', duration: 1,
+    source: 'ko', target: 'en', audio: meta,
+    segments: [{ id: 's1', text: '원본 문장', translation: 'Original line', speaker: 0, language: 'ko', start: 0, end: 1 }],
+    summary: { status: 'ready', level: 'standard', overview: 'Original summary.' },
+  });
 
-    // Multi-level summary cache isolation
-    store.updateSummary('conv-e1', { level: 'detailed', status: 'ready', overview: 'Detailed overview.' });
-    store.updateSummary('conv-e1', { level: 'brief', status: 'failed', error: 'fail' });
-    const afterSum = store.get('conv-e1');
-    checks.push(afterSum.summary.levels.standard.overview === 'Original summary.' && afterSum.summary.levels.detailed.overview === 'Detailed overview.');
+  await store.updateSummary('conv-e1', { level: 'detailed', status: 'ready', overview: 'Detailed overview.' });
+  await store.updateSummary('conv-e1', { level: 'brief', status: 'failed', error: 'fail' });
+  const afterSum = await store.get('conv-e1');
+  checks.push(afterSum.summary.levels.standard.overview === 'Original summary.' && afterSum.summary.levels.detailed.overview === 'Detailed overview.');
 
-    // Double refinement preserves ORIGINAL backup & restore swaps back
-    store.updateSegments('conv-e1', [{ text: '개선1', translation: 'Refined 1', speaker: 0, start: 0, end: 4 }]);
-    store.updateSegments('conv-e1', [{ text: '개선2', translation: 'Refined 2', speaker: 0, start: 0, end: 6 }]);
-    const restored = store.restoreOriginalSegments('conv-e1');
-    checks.push(restored.segments[0].text === '원본 문장' && restored.audioRefined === false && restored.duration === 1 && restored.originalSegments.length === 0);
+  await store.updateSegments('conv-e1', [{ text: '개선1', translation: 'Refined 1', speaker: 0, start: 0, end: 4 }]);
+  await store.updateSegments('conv-e1', [{ text: '개선2', translation: 'Refined 2', speaker: 0, start: 0, end: 6 }]);
+  const restored = await store.restoreOriginalSegments('conv-e1');
+  checks.push(restored.segments[0].text === '원본 문장' && restored.audioRefined === false && restored.duration === 1 && restored.originalSegments.length === 0);
 
-    // Search index + export formats
-    checks.push(/원본 문장/.test(store.list()[0].searchText));
-    const expSegs = [{ text: '안녕', translation: 'Hello', speaker: 0, target: 'en', start: 0, end: 2, final: true, done: true }];
-    checks.push(
-      /POLYGLOT LIVE/.test(exportTranscript(expSegs, 'txt'))
-      && /00:00:00,000 --> /.test(exportTranscript(expSegs, 'srt'))
-      && JSON.parse(exportTranscript(expSegs, 'json')).app === 'Polyglot Live',
-    );
+  const list = await store.list();
+  checks.push(/원본 문장/.test(list[0].searchText));
+  const expSegs = [{ text: '안녕', translation: 'Hello', speaker: 0, target: 'en', start: 0, end: 2, final: true, done: true }];
+  checks.push(
+    /POLYGLOT LIVE/.test(exportTranscript(expSegs, 'txt'))
+    && /00:00:00,000 --> /.test(exportTranscript(expSegs, 'srt'))
+    && JSON.parse(exportTranscript(expSegs, 'json')).app === 'Polyglot Live',
+  );
 
-    // Eviction cascades audio removal + path traversal rejected
-    store.save({ id: 'conv-e2', endedAt: '2026-12-25T11:00:00.000Z', segments: [{ id: 's2', text: 'two', start: 0, end: 1 }] });
-    store.save({ id: 'conv-e3', endedAt: '2026-12-25T12:00:00.000Z', segments: [{ id: 's3', text: 'three', start: 0, end: 1 }] });
-    checks.push(removed.includes('conv-e1') && audioStore.resolveFile('conv-e1') === null);
-    let traversalBlocked = false;
-    try { audioStore.saveBuffer('../evil', Buffer.from('x'), { mimeType: 'audio/wav' }); } catch { traversalBlocked = true; }
-    checks.push(traversalBlocked);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  await store.save({ id: 'conv-e2', endedAt: '2026-12-25T11:00:00.000Z', segments: [{ id: 's2', text: 'two', start: 0, end: 1 }] });
+  await store.save({ id: 'conv-e3', endedAt: '2026-12-25T12:00:00.000Z', segments: [{ id: 's3', text: 'three', start: 0, end: 1 }] });
+  checks.push(removed.includes('conv-e1') && (await audioStore.get('conv-e1')) === null);
 
-  const score = ratioScore(checks);
+  let traversalBlocked = false;
+  try { await audioStore.save('../evil', new Uint8Array(10), { mimeType: 'audio/wav' }); } catch { traversalBlocked = true; }
+  checks.push(traversalBlocked);
+
   return {
     id: 'history_storage_export',
     name: 'History, Audio & Export',
     weight: 0.10,
-    score,
+    score: ratioScore(checks),
     passed: checks.every(Boolean),
     summary: `${checks.filter(Boolean).length}/${checks.length} checks (cache, backup/restore, export, eviction)`,
     metrics: { checksPassed: checks.filter(Boolean).length, checksTotal: checks.length },
   };
 }
 
+function createKvStorageMock() {
+  const map = new Map();
+  let cryptoKey = null;
+  return {
+    map,
+    async getItem(key) { return map.has(key) ? map.get(key) : null; },
+    async setItem(key, value) { map.set(key, String(value)); },
+    async removeItem(key) { map.delete(key); },
+    async getCryptoKey() { return cryptoKey; },
+    async setCryptoKey(k) { cryptoKey = k; },
+    async removeCryptoKey() { cryptoKey = null; },
+    snapshot() { return JSON.stringify([...map.entries()]); },
+  };
+}
+
 async function evalDriveSyncSecurity() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polyglot-eval-drive-'));
   const checks = [];
-  try {
-    // 1. Settings sanitization
-    const norm = normalizeSettings({ source: '__proto__', model: 'https://evil', noiseMode: 'invalid' });
-    checks.push(norm.source === 'auto' && norm.model === DEFAULT_GEMINI_MODEL && norm.noiseMode === 'voice-focus');
+  const norm = normalizeSettings({ source: '__proto__', model: 'https://evil', noiseMode: 'invalid' });
+  checks.push(norm.source === 'auto' && norm.model === DEFAULT_GEMINI_MODEL && norm.noiseMode === 'voice-focus');
 
-    // 2. PKCE + iOS redirect URI
-    const pkce = await generatePkcePair();
-    const redir = deriveIosRedirectUri('12345-abc.apps.googleusercontent.com');
-    checks.push(pkce.verifier.length >= 43 && pkce.challenge !== pkce.verifier && redir.redirectUri.startsWith('com.googleusercontent.apps.'));
+  const pkce = await generatePkcePair();
+  const redir = deriveIosRedirectUri('12345-abc.apps.googleusercontent.com');
+  checks.push(pkce.verifier.length >= 43 && pkce.challenge !== pkce.verifier && redir.redirectUri.startsWith('com.googleusercontent.apps.'));
 
-    // 3. DriveSyncManager local-first push + resumable upload + remote-only pull + on-demand download
-    const files = new Map();
-    const content = new Map();
-    let seq = 1;
-    const mockFetch = async (url, opts = {}) => {
-      const u = new URL(String(url));
-      const method = opts.method || 'GET';
-      if (u.pathname.endsWith('/about')) return new Response(JSON.stringify({ user: { emailAddress: 'eval@example.com', displayName: 'Eval' } }));
-      if (u.pathname === '/drive/v3/files' && method === 'GET') {
-        const q = u.searchParams.get('q') || '';
-        const list = [...files.values()].filter(f => !f.trashed && (!q.includes('name=') || q.includes(`'${f.name}'`)));
-        return new Response(JSON.stringify({ files: list }));
-      }
-      if (u.pathname === '/drive/v3/files' && method === 'POST') {
-        const b = JSON.parse(opts.body);
-        const id = `f-${seq++}`;
-        const f = { id, name: b.name, mimeType: b.mimeType, modifiedTime: new Date().toISOString(), appProperties: b.appProperties || {} };
-        files.set(id, f);
-        return new Response(JSON.stringify(f));
-      }
-      if (u.pathname.startsWith('/upload/drive/v3/files') && u.searchParams.get('uploadType') === 'multipart') {
-        const bodyStr = Buffer.from(opts.body).toString('utf8');
-        const id = `f-${seq++}`;
-        const nameMatch = bodyStr.match(/"name":"([^"]+)"/);
-        const f = { id, name: nameMatch?.[1] || 'item.json', modifiedTime: new Date().toISOString(), appProperties: {} };
-        const jsonStart = bodyStr.lastIndexOf('{"id":');
-        const jsonEnd = bodyStr.lastIndexOf('\r\n--');
-        if (jsonStart !== -1 && jsonEnd > jsonStart) content.set(id, bodyStr.slice(jsonStart, jsonEnd));
-        files.set(id, f);
-        return new Response(JSON.stringify(f));
-      }
-      if (u.pathname.startsWith('/upload/drive/v3/files') && u.searchParams.get('uploadType') === 'resumable') {
-        const id = `aud-${seq++}`;
-        files.set(id, { id, name: 'audio.wav', modifiedTime: new Date().toISOString() });
-        return new Response('', { status: 200, headers: { location: `https://upload.example/${id}` } });
-      }
-      if (u.hostname === 'upload.example') {
-        const id = u.pathname.slice(1);
-        content.set(id, Buffer.from(opts.body));
-        return new Response(JSON.stringify(files.get(id)), { status: 200 });
-      }
-      const m = u.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/);
-      if (m && u.searchParams.get('alt') === 'media') {
-        const data = content.get(m[1]);
-        if (!data) return new Response('{}', { status: 404 });
-        return new Response(data, { status: 200 });
-      }
-      if (m && method === 'GET') {
-        const f = files.get(m[1]);
-        return f ? new Response(JSON.stringify(f)) : new Response('{}', { status: 404 });
-      }
-      return new Response('{}', { status: 200 });
-    };
+  // EncryptedKeyStore AES-GCM zero-plaintext & Drive token isolation
+  const kv = createKvStorageMock();
+  const ks = new EncryptedKeyStore({ storage: kv, crypto: webcrypto });
+  await ks.saveKeys({ gemini: 'gem-secret-eval-123', deepgram: '', groq: '', soniox: '' }, { remember: true });
+  await ks.saveDriveAuth({ refreshToken: '1//secret-ref-eval', accessToken: 'ya29.secret-eval', expiresAt: Date.now() + 3600000, email: 'eval@example.com' });
+  const dump = kv.snapshot();
+  checks.push(!dump.includes('gem-secret-eval-123') && !dump.includes('1//secret-ref-eval') && (await ks.loadKeys()).gemini === 'gem-secret-eval-123');
 
-    const hist = new HistoryStore(path.join(dir, 'history.json'), 50);
-    const audioStore = new AudioStore(path.join(dir, 'recordings'));
-    const rec = new SessionAudioRecorder(path.join(dir, 'recordings'), 16000, 1);
-    rec.append(Buffer.alloc(16000 * 2));
-    const meta = audioStore.attachTempFile('conv-d1', rec.finalize());
-    hist.save({ id: 'conv-d1', title: 'Sync Test', source: 'ko', target: 'en', audio: meta, segments: [{ id: 's1', text: '안녕', translation: 'Hi', start: 0, end: 1 }] });
+  // Native Keychain delegation
+  const keychain = new Map();
+  const nativeKs = new EncryptedKeyStore({
+    nativePlugin: {
+      async saveSecret({ service, account, value }) { keychain.set(`${service}:${account}`, value); return { ok: true }; },
+      async loadSecret({ service, account }) { return { value: keychain.get(`${service}:${account}`) ?? null }; },
+      async deleteSecret({ service, account }) { keychain.delete(`${service}:${account}`); return { ok: true }; },
+    },
+    storage: createKvStorageMock(),
+    crypto: webcrypto,
+  });
+  await nativeKs.saveKeys({ gemini: 'gem-kc-1', deepgram: '', groq: '', soniox: '' }, { remember: true });
+  checks.push(keychain.size >= 1 && (await nativeKs.loadKeys()).gemini === 'gem-kc-1');
 
-    let savedState = null;
-    const sync = new DriveSyncManager({
-      historyStore: hist,
-      getClientConfig: () => ({ clientId: '12345.apps.googleusercontent.com', clientSecret: '' }),
-      loadAuth: () => savedState,
-      saveAuth: s => { savedState = s; },
-      clearAuth: () => { savedState = null; },
-      readLocalAudio: id => audioStore.readBuffer(id, hist.get(id)?.audio),
-      writeLocalAudio: (id, bytes, m) => audioStore.saveBuffer(id, bytes, m),
-      fetchImpl: mockFetch,
-    });
-    await sync.connectWithTokens({ accessToken: 'tok', refreshToken: 'ref', expiresAt: Date.now() + 3600000 });
-    const res = await sync.syncNow();
-    checks.push(res.uploaded >= 1 && Boolean(hist.get('conv-d1')?.cloud?.conversationFileId));
-    checks.push(Boolean(savedState?.refreshToken));
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  // DriveSyncManager push test
+  const files = new Map();
+  const content = new Map();
+  let seq = 1;
+  const enc = new TextEncoder();
+  const mockFetch = async (url, opts = {}) => {
+    const u = new URL(String(url));
+    const method = opts.method || 'GET';
+    if (u.pathname.endsWith('/about')) return new Response(JSON.stringify({ user: { emailAddress: 'eval@example.com', displayName: 'Eval' } }));
+    if (u.pathname === '/drive/v3/files' && method === 'GET') {
+      const q = u.searchParams.get('q') || '';
+      const list = [...files.values()].filter(f => !f.trashed && (!q.includes('name=') || q.includes(`'${f.name}'`)));
+      return new Response(JSON.stringify({ files: list }));
+    }
+    if (u.pathname === '/drive/v3/files' && method === 'POST') {
+      const b = JSON.parse(opts.body);
+      const id = `f-${seq++}`;
+      const f = { id, name: b.name, mimeType: b.mimeType, modifiedTime: new Date().toISOString(), appProperties: b.appProperties || {} };
+      files.set(id, f);
+      return new Response(JSON.stringify(f));
+    }
+    if (u.pathname.startsWith('/upload/drive/v3/files') && u.searchParams.get('uploadType') === 'multipart') {
+      const bodyStr = new TextDecoder().decode(opts.body instanceof Uint8Array ? opts.body : enc.encode(String(opts.body)));
+      const id = `f-${seq++}`;
+      const nameMatch = bodyStr.match(/"name":"([^"]+)"/);
+      const f = { id, name: nameMatch?.[1] || 'item.json', modifiedTime: new Date().toISOString(), appProperties: {} };
+      files.set(id, f);
+      return new Response(JSON.stringify(f));
+    }
+    if (u.pathname.startsWith('/upload/drive/v3/files') && u.searchParams.get('uploadType') === 'resumable') {
+      const id = `aud-${seq++}`;
+      files.set(id, { id, name: 'audio.wav', modifiedTime: new Date().toISOString() });
+      return new Response('', { status: 200, headers: { location: `https://upload.example/${id}` } });
+    }
+    if (u.hostname === 'upload.example') {
+      const id = u.pathname.slice(1);
+      content.set(id, opts.body);
+      return new Response(JSON.stringify(files.get(id)), { status: 200 });
+    }
+    return new Response('{}', { status: 200 });
+  };
 
-  const score = ratioScore(checks);
+  let backing = [];
+  const hist = new HistoryStore({
+    storage: {
+      async loadAll() { return backing.map(x => structuredClone(x)); },
+      async saveAll(items) { backing = items.map(x => structuredClone(x)); },
+    },
+  });
+  const audioStore = new AudioStore();
+  const rec = new SessionAudioRecorder(16000, 1);
+  rec.append(new Uint8Array(16000 * 2));
+  const fin = rec.finalize();
+  const meta = await audioStore.save('conv-d1', fin.bytes, fin);
+  await hist.save({ id: 'conv-d1', title: 'Sync Test', source: 'ko', target: 'en', audio: meta, segments: [{ id: 's1', text: '안녕', translation: 'Hi', start: 0, end: 1 }] });
+  let savedState = null;
+  const sync = new DriveSyncManager({
+    historyStore: hist,
+    getClientConfig: () => ({ clientId: '12345.apps.googleusercontent.com', clientSecret: '' }),
+    loadAuth: async () => savedState,
+    saveAuth: async s => { savedState = s; },
+    clearAuth: async () => { savedState = null; },
+    readLocalAudio: async id => audioStore.get(id),
+    writeLocalAudio: async (id, bytes, m) => audioStore.save(id, bytes, m),
+    fetchImpl: mockFetch,
+  });
+  await sync.connectWithTokens({ accessToken: 'tok', refreshToken: 'ref', expiresAt: Date.now() + 3600000 });
+  const res = await sync.syncNow();
+  checks.push(res.uploaded >= 1 && Boolean((await hist.get('conv-d1'))?.cloud?.conversationFileId));
+
   return {
     id: 'drive_sync_security',
     name: 'Drive Sync & Security',
     weight: 0.10,
-    score,
+    score: ratioScore(checks),
     passed: checks.every(Boolean),
-    summary: `${checks.filter(Boolean).length}/${checks.length} checks (settings, PKCE, Drive sync)`,
+    summary: `${checks.filter(Boolean).length}/${checks.length} checks (settings, PKCE, AES-GCM/KC, Drive)`,
     metrics: { checksPassed: checks.filter(Boolean).length, checksTotal: checks.length },
   };
 }
@@ -814,8 +790,7 @@ function parseNodeTestSummary(output) {
 
 async function evalUiPackagingSuite(fast) {
   const checks = [];
-  // 1. HTML DOM contract & CSP
-  const html = fs.readFileSync(path.join(ROOT_DIR, 'src/ui/index.html'), 'utf8');
+  const html = fs.readFileSync(path.join(ROOT_DIR, 'www/index.html'), 'utf8');
   const requiredIds = [
     'record-button', 'end-button', 'source-language', 'target-language', 'swap-languages',
     'quick-noise-mode', 'summary-audio-bar', 'improve-audio-button', 'restore-original-button',
@@ -825,31 +800,21 @@ async function evalUiPackagingSuite(fast) {
   checks.push(requiredIds.every(id => html.includes(`id="${id}"`)));
   checks.push(/http-equiv="Content-Security-Policy"/i.test(html));
 
-  // 2. IPC handle() <-> preload invoke() parity
-  const mainSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/main.cjs'), 'utf8');
-  const preloadSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/preload.cjs'), 'utf8');
-  const invokeChannels = [...preloadSrc.matchAll(/invoke\(\s*'([^']+)'/g)].map(m => m[1]);
-  const handleChannels = new Set([...mainSrc.matchAll(/handle\(\s*'([^']+)'/g)].map(m => m[1]));
-  const missingHandles = invokeChannels.filter(ch => !handleChannels.has(ch));
-  checks.push(invokeChannels.length >= 20 && missingHandles.length === 0);
-
   if (fast) {
-    const score = ratioScore(checks);
     return {
       id: 'ui_packaging_suite',
-      name: 'UI, IPC & Full Test Suite',
+      name: 'UI, Viewports & Full Suite',
       weight: 0.10,
-      score,
+      score: ratioScore(checks),
       passed: checks.every(Boolean),
       summary: `fast: ${checks.filter(Boolean).length}/${checks.length} contracts (tests skipped)`,
       metrics: { mode: 'fast', checksPassed: checks.filter(Boolean).length, checksTotal: checks.length },
     };
   }
 
-  // 3. Full syntax check & test suite
   let checkOk = true;
   try {
-    execFileSync(process.execPath, [path.join(ROOT_DIR, 'scripts/check.cjs')], {
+    execFileSync(process.execPath, [path.join(ROOT_DIR, 'scripts/check.mjs')], {
       cwd: ROOT_DIR,
       env: process.env,
       stdio: 'pipe',
@@ -860,7 +825,7 @@ async function evalUiPackagingSuite(fast) {
   checks.push(checkOk);
 
   const testDir = path.join(ROOT_DIR, 'test');
-  const testFiles = fs.readdirSync(testDir).filter(f => f.endsWith('.test.cjs')).sort().map(f => path.join('test', f));
+  const testFiles = fs.readdirSync(testDir).filter(f => f.endsWith('.test.mjs')).sort().map(f => path.join('test', f));
   let testOutput = '';
   let testExitOk = true;
   try {
@@ -878,15 +843,14 @@ async function evalUiPackagingSuite(fast) {
   const summary = parseNodeTestSummary(testOutput);
   checks.push(testExitOk && summary.fail === 0 && summary.total > 0);
 
-  const score = ratioScore(checks);
   return {
     id: 'ui_packaging_suite',
-    name: 'UI, IPC & Full Test Suite',
+    name: 'UI, Viewports & Full Suite',
     weight: 0.10,
-    score,
+    score: ratioScore(checks),
     passed: checks.every(Boolean),
-    summary: `${summary.pass}/${summary.total} tests · IPC ${invokeChannels.length - missingHandles.length}/${invokeChannels.length}`,
-    metrics: { testPass: summary.pass, testFail: summary.fail, testTotal: summary.total, ipcChannels: invokeChannels.length, missingHandles },
+    summary: `${summary.pass}/${summary.total} tests (CDP UI, 12 iPhones, Xcode)`,
+    metrics: { testPass: summary.pass, testFail: summary.fail, testTotal: summary.total },
   };
 }
 
@@ -904,7 +868,6 @@ async function evalAcousticHeadroom() {
   const activeSpeech = ff.samples.subarray(Math.floor((ffMeta.activeSpeechRangeSec?.[0] ?? 2.4) * sr));
   const [sp0, sp1] = ffMeta.speechRangeSec;
 
-  // 1. Gain headroom (natural, -10 dB low-SNR, -15 dB ultra-far-field)
   const rawNat = runWorkletOnFloat32('raw-dialogue', ff.samples, sr);
   const ffNat = runWorkletOnFloat32('far-field', ff.samples, sr);
   const natDb = Number(ratioToDb(int16SliceRms(ffNat.pcm, sp0, sp1, sr), int16SliceRms(rawNat.pcm, sp0, sp1, sr)).toFixed(2));
@@ -920,15 +883,12 @@ async function evalAcousticHeadroom() {
   const low15 = new Float32Array(realSil.length + activeSpeech.length);
   low15.set(realSil, 0);
   for (let i = 0; i < activeSpeech.length; i++) low15[realSil.length + i] = realSil[i % realSil.length] + activeSpeech[i] * 0.178;
-  const low15Raw = runWorkletOnFloat32('raw-dialogue', low15, sr);
-  const low15Ff = runWorkletOnFloat32('far-field', low15, sr);
   const low15Db = Number(ratioToDb(
-    int16SliceRms(low15Ff.pcm, 2, low15.length / sr, sr),
-    int16SliceRms(low15Raw.pcm, 2, low15.length / sr, sr),
+    int16SliceRms(runWorkletOnFloat32('far-field', low15, sr).pcm, 2, low15.length / sr, sr),
+    int16SliceRms(runWorkletOnFloat32('raw-dialogue', low15, sr).pcm, 2, low15.length / sr, sr),
   ).toFixed(2));
   const gainHeadroom = Number(((scoreLinear(natDb, 6, 26) + scoreLinear(low10Db, 6, 26) + scoreLinear(low15Db, 4, 24)) / 3).toFixed(2));
 
-  // 2. Near -> Far handoff speed (250ms, 500ms, full 3.5s)
   const ho = new Float32Array(Math.floor(7.9 * sr));
   ho.set(realSil, 0);
   for (let i = 0; i < 2 * sr; i++) ho[2 * sr + i] = Math.max(-0.9, Math.min(0.9, activeSpeech[i] * 12));
@@ -941,7 +901,6 @@ async function evalAcousticHeadroom() {
   const hoFullDb = Number(ratioToDb(int16SliceRms(hoFf.pcm, 4.4, 7.9, sr), int16SliceRms(hoRaw.pcm, 4.4, 7.9, sr)).toFixed(2));
   const handoffSpeed = Number(((scoreLinear(ho250Db, 0, 22) + scoreLinear(ho500Db, 4, 24) + scoreLinear(hoFullDb, 8, 26)) / 3).toFixed(2));
 
-  // 3. Short reply capture (350ms + 200ms)
   const makeReply = durSec => {
     const rep = ff.samples.subarray(Math.floor(2.6 * sr), Math.floor((2.6 + durSec) * sr));
     const sc = new Float32Array(realSil.length + rep.length + sr);
@@ -958,7 +917,6 @@ async function evalAcousticHeadroom() {
   const vadRate = ((rep350.vadHit ? 1 : 0) + (rep200.vadHit ? 1 : 0)) * 50;
   const shortReplyCapture = Number((0.4 * scoreLinear(rep350.db, 4, 24) + 0.3 * scoreLinear(rep200.db, 4, 24) + 0.3 * vadRate).toFixed(2));
 
-  // 4. Noise & 120 BPM rhythmic beat immunity
   const silLen = Math.floor(2 * sr);
   const realSil6 = new Float32Array(silLen * 3);
   for (let r = 0; r < 3; r++) realSil6.set(ff.samples.subarray(0, silLen), r * silLen);
@@ -981,7 +939,6 @@ async function evalAcousticHeadroom() {
     + 0.30 * Math.max(0, 100 - beatFalse * 25)
   ).toFixed(2));
 
-  // 5. 3-speaker balance, burst limiter headroom, harmonic fidelity
   const msFf = runWorkletOnFloat32('far-field', ms.samples, sr);
   const spkRms = msMeta.speakers.map(s => int16SliceRms(msFf.pcm, s.rangeSec[0], s.rangeSec[1], sr));
   const spkMean = spkRms.reduce((a, b) => a + b, 0) / Math.max(1, spkRms.length);
@@ -1081,6 +1038,14 @@ async function evalUnseenHygieneHoldout() {
   };
 }
 
+function resolveCliPath(p) {
+  if (!p) return '';
+  if (path.isAbsolute(p)) return p;
+  const fromCwd = path.resolve(process.cwd(), p);
+  if (fs.existsSync(fromCwd)) return fromCwd;
+  return path.resolve(ROOT_DIR, p);
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const startedAt = Date.now();
@@ -1105,7 +1070,7 @@ async function main() {
   const mode = opts.live ? 'live' : opts.fast ? 'fast' : 'full';
   const report = {
     schemaVersion: 2,
-    target: 'desktop',
+    target: 'ios',
     mode,
     generatedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAt,
@@ -1139,7 +1104,7 @@ async function main() {
 
   const evalDir = path.join(ROOT_DIR, 'eval');
   const defaultBaselinePath = path.join(evalDir, 'baseline.json');
-  const baselinePath = opts.baselinePath ? path.resolve(ROOT_DIR, opts.baselinePath) : defaultBaselinePath;
+  const baselinePath = opts.baselinePath ? resolveCliPath(opts.baselinePath) : defaultBaselinePath;
 
   if (opts.baselinePath && !fs.existsSync(baselinePath)) {
     console.error(`Baseline file not found: ${baselinePath}`);
@@ -1169,7 +1134,7 @@ async function main() {
     }
     const baseline = {
       schemaVersion: 2,
-      target: 'desktop',
+      target: 'ios',
       updatedAt: report.generatedAt,
       capability: {
         overallScore: capOverallScore,
@@ -1194,7 +1159,7 @@ async function main() {
   let comparison = baseline ? compareAgainstBaseline(report, baseline, { strict: opts.strict }) : null;
 
   if (opts.verifyPrBaselinePath) {
-    const prBaselineFull = path.resolve(ROOT_DIR, opts.verifyPrBaselinePath);
+    const prBaselineFull = resolveCliPath(opts.verifyPrBaselinePath);
     if (!comparison) {
       comparison = {
         schemaVersion: 2,
