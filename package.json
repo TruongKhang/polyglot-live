@@ -1,0 +1,45 @@
+{
+  "name": "polyglot-live",
+  "version": "1.0.0",
+  "description": "Real-time multilingual conversation captions translated with Google Gemini.",
+  "main": "src/main.cjs",
+  "author": "Polyglot Live",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.cjs",
+    "check": "node scripts/check.cjs",
+    "eval": "node eval/run-eval.cjs",
+    "eval:strict": "node eval/run-eval.cjs --strict",
+    "eval:fast": "node eval/run-eval.cjs --fast",
+    "eval:live": "node eval/run-eval.cjs --live",
+    "dist": "electron-builder --win nsis --x64",
+    "pack": "electron-builder --win --dir --x64"
+  },
+  "dependencies": { "ws": "8.22.1" },
+  "devDependencies": { "electron": "45.2.1", "electron-builder": "26.18.0" },
+  "build": {
+    "appId": "com.polyglotlive.desktop",
+    "productName": "Polyglot Live",
+    "directories": { "output": "release", "buildResources": "build" },
+    "files": ["src/**/*", "package.json", "LICENSE"],
+    "asar": true,
+    "compression": "normal",
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "icon": "build/icon.ico",
+      "artifactName": "Polyglot-Live-Setup-${version}-${arch}.${ext}",
+      "signAndEditExecutable": true
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": false,
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}
