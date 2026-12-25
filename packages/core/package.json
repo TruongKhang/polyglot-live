@@ -1,0 +1,8 @@
+{
+  "name": "@polyglot-live/core",
+  "version": "1.0.0",
+  "description": "Shared platform-agnostic core engine for Polyglot Live (Desktop & iOS).",
+  "private": true,
+  "type": "module",
+  "license": "BUSL-1.1"
+}

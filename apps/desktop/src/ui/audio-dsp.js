@@ -1,4 +1,6 @@
-(function initPolyglotAudioDSP(root) {
+// AUTO-GENERATED FROM packages/core/audio-dsp.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/audio-dsp.mjs and run: node scripts/sync-shared.mjs
+(function initPolyglotAudioDSP() {
   'use strict';
 
   function normalizeNoiseMode(noiseMode) {
@@ -96,12 +98,14 @@
     };
   }
 
-  const api = { getMediaConstraints, createVoiceChain };
+  const api = { normalizeNoiseMode, getMediaConstraints, createVoiceChain };
+
+  globalThis.PolyglotAudioDSP = api;
+  if (typeof window !== 'undefined') {
+    window.PolyglotAudioDSP = api;
+  }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   }
-  if (root) {
-    root.PolyglotAudioDSP = api;
-  }
-})(typeof window !== 'undefined' ? window : globalThis);
+})();

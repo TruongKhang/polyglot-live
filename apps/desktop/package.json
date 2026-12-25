@@ -23,7 +23,12 @@
     "appId": "com.polyglotlive.desktop",
     "productName": "Polyglot Live",
     "directories": { "output": "release", "buildResources": "build" },
-    "files": ["src/**/*", "package.json", { "from": "../../LICENSE", "to": "LICENSE" }],
+    "files": [
+      "src/**/*",
+      "package.json",
+      { "from": "../../packages/core", "to": "packages/core" },
+      { "from": "../../LICENSE", "to": "LICENSE" }
+    ],
     "asar": true,
     "compression": "normal",
     "win": {

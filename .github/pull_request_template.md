@@ -1,7 +1,8 @@
 ## Summary
 <!-- Concise summary of what this PR changes and why. -->
 
-## Affected Apps
+## Affected Areas
+- [ ] `packages/core` / `packages/eval` (shared single source of truth — ran `node scripts/sync-shared.mjs`)
 - [ ] `apps/desktop` (Windows Electron)
 - [ ] `apps/ios` (iPhone 13–17 · Capacitor 7 + Swift + PWA)
 - [ ] Shared CI / Docs / Root config

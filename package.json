@@ -5,7 +5,9 @@
   "private": true,
   "license": "BUSL-1.1",
   "scripts": {
-    "check": "node apps/desktop/scripts/check.cjs && node apps/ios/scripts/check.mjs && node --check scripts/ci-hygiene.mjs",
+    "sync:shared": "node scripts/sync-shared.mjs",
+    "sync:check": "node scripts/sync-shared.mjs --check",
+    "check": "node apps/desktop/scripts/check.cjs && node apps/ios/scripts/check.mjs && node scripts/check-packages.mjs && node scripts/sync-shared.mjs --check",
     "hygiene": "node scripts/ci-hygiene.mjs",
     "test": "npm run test:desktop && npm run test:ios",
     "test:desktop": "npm --prefix apps/desktop test",

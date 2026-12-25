@@ -93,11 +93,14 @@ pnpm --dir apps/desktop dist     # Build Windows NSIS installer (.exe)
 
 ```text
 polyglot-live/
+├── packages/
+│   ├── core/           # Single source of truth: core, vad, speech, drive-sync, audio-dsp, audio-worklet (pure ESM)
+│   └── eval/           # Shared eval modules: scoring, cases, references, live-eval
 ├── apps/
-│   ├── desktop/        # Windows Electron app (src, test, eval, docs, build, scripts)
-│   └── ios/            # Capacitor 7 + Swift iOS app & PWA (www, ios, test, eval, docs, scripts)
-├── scripts/            # Unified ci-hygiene.mjs, pr-workflow.ps1, pr-workflow.sh
-├── .github/workflows/  # eval.yml (Desktop + iOS strict CI) & build-ios-ipa.yml (path-filtered)
+│   ├── desktop/        # Windows Electron app (thin shims + main/UI, test, eval, docs, build, scripts)
+│   └── ios/            # Capacitor 7 + Swift iOS app & PWA (synced core + iOS UI/bridge, ios, test, eval, docs)
+├── scripts/            # sync-shared.mjs, check-packages.mjs, ci-hygiene.mjs, pr-workflow.{ps1,sh}
+├── .github/workflows/  # eval.yml (Desktop + iOS strict CI + sync drift check) & build-ios-ipa.yml
 ├── LICENSE             # Business Source License 1.1 (BUSL-1.1)
 ├── COMMERCIAL_LICENSE.md
 ├── CONTRIBUTING.md

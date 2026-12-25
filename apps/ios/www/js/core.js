@@ -1,3 +1,5 @@
+// AUTO-GENERATED FROM packages/core/core.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/core.mjs and run: node scripts/sync-shared.mjs
 const LANGUAGES = {
   en: 'English', ko: 'Korean', vi: 'Vietnamese', ja: 'Japanese',
   zh: 'Chinese (Simplified)', 'zh-TW': 'Chinese (Traditional)',
@@ -367,6 +369,12 @@ function normalizeLanguageTag(value, fallback = 'auto') {
   if (Object.hasOwn(LANGUAGES, trimmed)) return trimmed;
   if (Object.hasOwn(LANGUAGES, lower)) return lower;
   return GROQ_LANGUAGE_TO_CODE.get(lower) || trimmed;
+}
+
+function asBytes(u8) {
+  return typeof Buffer !== 'undefined' && typeof Buffer.from === 'function'
+    ? Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength)
+    : u8;
 }
 
 function toUint8Array(data) {
@@ -1890,7 +1898,7 @@ function buildWavFromPcm(pcmSlice, sampleRate, channels, bitsPerSample = 16) {
   writeAsciiBytes(out, 36, 'data');
   view.setUint32(40, pcmSlice.byteLength, true);
   out.set(pcmSlice, 44);
-  return out;
+  return asBytes(out);
 }
 
 function splitWavIntoChunks(wavBytes, options = {}) {
@@ -1900,14 +1908,14 @@ function splitWavIntoChunks(wavBytes, options = {}) {
   const raw = toUint8Array(wavBytes);
   const meta = parseWavMetadata(raw);
   if (!meta || meta.audioFormat !== 1 || meta.bitsPerSample !== 16) {
-    return [{ bytes: raw, startSec: 0, durationSec: 0, mimeType: 'audio/wav' }];
+    return [{ bytes: asBytes(raw), startSec: 0, durationSec: 0, mimeType: 'audio/wav' }];
   }
   const { sampleRate, channels, blockAlign, bitsPerSample, dataOffset, dataSize } = meta;
   const totalFrames = Math.floor(dataSize / blockAlign);
   const totalSec = totalFrames / sampleRate;
   if (totalFrames === 0 || totalSec <= targetChunkSec + minChunkSec) {
     return [{
-      bytes: raw,
+      bytes: asBytes(raw),
       startSec: 0,
       durationSec: Number(totalSec.toFixed(3)),
       mimeType: 'audio/wav',

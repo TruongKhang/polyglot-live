@@ -1,4 +1,6 @@
-/* Capture mono PCM in 64 ms packets. AudioContext handles device resampling. */
+// AUTO-GENERATED FROM packages/core/audio-worklet.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/audio-worklet.mjs and run: node scripts/sync-shared.mjs
+/* Capture mono PCM in 64 ms packets with STFT decision-directed Wiener denoiser + voice gate. */
 const FFT_SIZE = 256;
 const FFT_HALF = FFT_SIZE >> 1;
 const FFT_HOP = 128;
@@ -112,38 +114,43 @@ function softLimit(x) {
   return x < 0 ? -limited : limited;
 }
 
-class PCMCapture extends AudioWorkletProcessor {
-  constructor() {
-    super();
+class PcmGateCore {
+  constructor(options = {}) {
     this.buffer = new Int16Array(1024);
     this.index = 0;
-    // Default to raw pass-through until a { type: 'config' } message is received.
-    this.noiseMode = 'passthrough';
-    this.sr = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 16000;
-    this.initVoiceGate();
+    this.noiseMode = options.noiseMode || 'passthrough';
+    this.sr = typeof options.sampleRate === 'number' && options.sampleRate > 0 ? options.sampleRate : 16000;
+    this.onPacket = typeof options.onPacket === 'function' ? options.onPacket : null;
+    if (this.noiseMode === 'far-field') this.initFarField();
+    else this.initVoiceGate();
+  }
 
-    this.port.onmessage = event => {
-      const data = event.data;
-      if (data === 'flush') {
-        if (this.index) {
-          const tail = this.buffer.slice(0, this.index);
-          this.port.postMessage({ audio: tail.buffer, level: 0, flushed: true }, [tail.buffer]);
-          this.index = 0;
-        } else this.port.postMessage({ flushed: true });
-        return;
-      }
-      if (data && typeof data === 'object' && data.type === 'config') {
-        const nextMode = (data.noiseMode === 'raw-dialogue' || data.noiseMode === 'far-field')
-          ? data.noiseMode
-          : 'voice-focus';
-        if (nextMode === 'voice-focus' && this.noiseMode !== 'voice-focus') {
-          this.initVoiceGate();
-        } else if (nextMode === 'far-field' && this.noiseMode !== 'far-field') {
-          this.initFarField();
-        }
-        this.noiseMode = nextMode;
-      }
-    };
+  emitPacket(msg, packetsOut) {
+    if (packetsOut) packetsOut.push(msg);
+    if (this.onPacket) this.onPacket(msg);
+  }
+
+  setNoiseMode(rawMode) {
+    const nextMode = (rawMode === 'raw-dialogue' || rawMode === 'far-field') ? rawMode : 'voice-focus';
+    if (nextMode === 'voice-focus' && this.noiseMode !== 'voice-focus') {
+      this.initVoiceGate();
+    } else if (nextMode === 'far-field' && this.noiseMode !== 'far-field') {
+      this.initFarField();
+    }
+    this.noiseMode = nextMode;
+  }
+
+  flush() {
+    if (this.index) {
+      const tail = this.buffer.slice(0, this.index);
+      const msg = { audio: tail.buffer, level: 0, flushed: true };
+      this.index = 0;
+      this.emitPacket(msg);
+      return msg;
+    }
+    const msg = { flushed: true };
+    this.emitPacket(msg);
+    return msg;
   }
 
   initVoiceGate() {
@@ -155,10 +162,10 @@ class PCMCapture extends AudioWorkletProcessor {
     this.minFloor = 0.0015;
     this.maxFloor = 0.06;
     this.minSpeechRms = 0.0055;
-    this.floorGain = 0.18; // ~ -15 dB soft attenuation, never hard-zeroed
+    this.floorGain = 0.18;
     this.currentGain = 1.0;
     this.targetGain = 1.0;
-    this.hangSamples = Math.round(0.28 * sr); // 280 ms hang-time
+    this.hangSamples = Math.round(0.28 * sr);
     this.hangRemaining = 0;
     this.attackAlpha = 1 - Math.exp(-1 / (0.004 * sr));
     this.releaseAlpha = 1 - Math.exp(-1 / (0.05 * sr));
@@ -166,7 +173,6 @@ class PCMCapture extends AudioWorkletProcessor {
     this.windowAccum = 0;
     this.windowValues = [];
 
-    // Preallocated STFT decision-directed Wiener buffers (zero per-frame heap alloc).
     this.stftIn = new Float32Array(FFT_SIZE);
     this.stftOut = new Float32Array(FFT_SIZE);
     this.stftHopOut = new Float32Array(FFT_HOP);
@@ -228,7 +234,7 @@ class PCMCapture extends AudioWorkletProcessor {
     this.ffOutReleaseAlpha = 1 - Math.exp(-1 / (0.040 * sr));
   }
 
-  processFarFieldSlice(channel, start, end) {
+  processFarFieldSlice(channel, start, end, packetsOut) {
     const len = end - start;
     if (len <= 0) return 0;
 
@@ -328,7 +334,7 @@ class PCMCapture extends AudioWorkletProcessor {
       outEnergy += outSample * outSample;
 
       if (this.index === this.buffer.length) {
-        this.port.postMessage({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, [this.buffer.buffer]);
+        this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
         this.buffer = new Int16Array(1024);
         this.index = 0;
       }
@@ -409,9 +415,7 @@ class PCMCapture extends AudioWorkletProcessor {
       if (g < this.binFloor[k]) g = this.binFloor[k];
       if (g > 1) g = 1;
       this.binGain[k] = g;
-
-      const cleanEst = psd * g * g;
-      this.prevCleanPsd[k] = cleanEst;
+      this.prevCleanPsd[k] = psd * g * g;
 
       if (k >= this.lowVoiceBin && k <= this.highVoiceBin) {
         const safeP = Math.max(psd, 1e-10);
@@ -422,7 +426,6 @@ class PCMCapture extends AudioWorkletProcessor {
       }
     }
 
-    // Frequency smoothing reduces musical-noise artifacts.
     this.smoothGain[0] = this.binGain[0];
     this.smoothGain[FFT_HALF] = this.binGain[FFT_HALF];
     for (let k = 1; k < FFT_HALF; k++) {
@@ -457,12 +460,12 @@ class PCMCapture extends AudioWorkletProcessor {
     return { flatness, bandSnr };
   }
 
-  processSlice(channel, start, end) {
+  processSlice(channel, start, end, packetsOut) {
     const len = end - start;
     if (len <= 0) return 0;
 
     if (this.noiseMode === 'far-field') {
-      return this.processFarFieldSlice(channel, start, end);
+      return this.processFarFieldSlice(channel, start, end, packetsOut);
     }
 
     if (this.noiseMode !== 'voice-focus') {
@@ -472,7 +475,7 @@ class PCMCapture extends AudioWorkletProcessor {
         this.buffer[this.index++] = sample < 0 ? sample * 32768 : sample * 32767;
         energy += sample * sample;
         if (this.index === this.buffer.length) {
-          this.port.postMessage({ audio: this.buffer.buffer, level: Math.sqrt(energy / len) }, [this.buffer.buffer]);
+          this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(energy / len) }, packetsOut);
           this.buffer = new Int16Array(1024);
           this.index = 0;
         }
@@ -502,7 +505,7 @@ class PCMCapture extends AudioWorkletProcessor {
         const blend = q25 < this.voiceNoiseFloor ? 0.5 : 0.6;
         this.voiceNoiseFloor = Math.max(
           this.minFloor,
-          Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - blend) + q25 * blend)
+          Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - blend) + q25 * blend),
         );
         this.windowValues.length = 0;
       }
@@ -516,7 +519,6 @@ class PCMCapture extends AudioWorkletProcessor {
     const ratioThreshold = active ? 0.25 : 0.35;
     let isSpeech = voiceRms >= threshold && voiceRatio >= ratioThreshold;
 
-    // Shift previous 128 samples left and fill next 128 samples into STFT frame.
     let outEnergy = 0;
     for (let i = start; i < end; i++) {
       const sample = Math.max(-1, Math.min(1, channel[i]));
@@ -534,14 +536,13 @@ class PCMCapture extends AudioWorkletProcessor {
       outEnergy += outSample * outSample;
 
       if (this.index === this.buffer.length) {
-        this.port.postMessage({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, [this.buffer.buffer]);
+        this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
         this.buffer = new Int16Array(1024);
         this.index = 0;
       }
 
       if (this.stftPos === FFT_HOP) {
         const spec = this.runStftFrame(isSpeech);
-        // Reject broadband flat noise bursts when SNR is weak; keep tonal speech intact.
         if (this.stftFrames > 10 && spec.flatness > 0.72 && spec.bandSnr < 3.0) {
           isSpeech = false;
         }
@@ -560,21 +561,61 @@ class PCMCapture extends AudioWorkletProcessor {
       const fAlpha = voiceRms < this.voiceNoiseFloor ? 0.1 : (voiceRatio < 0.35 ? 0.04 : 0.02);
       this.voiceNoiseFloor = Math.max(
         this.minFloor,
-        Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - fAlpha) + voiceRms * fAlpha)
+        Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - fAlpha) + voiceRms * fAlpha),
       );
     }
 
     return outEnergy;
   }
 
-  process(inputs) {
-    const channel = inputs[0]?.[0];
-    if (!channel) return true;
+  process(channel) {
+    if (!channel || !channel.length) return [];
+    const packets = [];
     const sliceSize = 128;
     for (let offset = 0; offset < channel.length; offset += sliceSize) {
-      this.processSlice(channel, offset, Math.min(channel.length, offset + sliceSize));
+      this.processSlice(channel, offset, Math.min(channel.length, offset + sliceSize), packets);
     }
-    return true;
+    return packets;
   }
 }
-registerProcessor('pcm-capture', PCMCapture);
+
+if (typeof AudioWorkletProcessor !== 'undefined') {
+  class PCMCapture extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      const sr = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 16000;
+      this.core = new PcmGateCore({
+        sampleRate: sr,
+        noiseMode: 'passthrough',
+        onPacket: msg => {
+          if (msg.audio) this.port.postMessage(msg, [msg.audio]);
+          else this.port.postMessage(msg);
+        },
+      });
+
+      this.port.onmessage = event => {
+        const data = event.data;
+        if (data === 'flush') {
+          this.core.flush();
+          return;
+        }
+        if (data && typeof data === 'object' && data.type === 'config') {
+          this.core.setNoiseMode(data.noiseMode);
+        }
+      };
+    }
+
+    get noiseMode() { return this.core.noiseMode; }
+    get currentGain() { return this.core.currentGain; }
+    get ffCurrentGain() { return this.core.ffCurrentGain; }
+    get ffAgcGain() { return this.core.ffAgcGain; }
+
+    process(inputs) {
+      const channel = inputs[0]?.[0];
+      if (!channel) return true;
+      this.core.process(channel);
+      return true;
+    }
+  }
+  registerProcessor('pcm-capture', PCMCapture);
+}
