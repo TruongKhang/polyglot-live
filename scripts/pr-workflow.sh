@@ -2,9 +2,19 @@
 set -euo pipefail
 
 ACTION="${1:-help}"
-BRANCH_ARG="${2:-}"
+shift || true
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+resolve_gh() {
+  if [ -x "${HOME}/.gemini/config/plugins/github/skills/github/scripts/gh" ]; then
+    echo "${HOME}/.gemini/config/plugins/github/skills/github/scripts/gh"
+  elif [ -x "/opt/antigravity/bin/gh" ]; then
+    echo "/opt/antigravity/bin/gh"
+  elif command -v gh >/dev/null 2>&1; then
+    command -v gh
+  fi
+}
 
 github_compare_url() {
   local branch="$1"
@@ -41,6 +51,7 @@ run_verify() {
 
 case "$ACTION" in
   start)
+    BRANCH_ARG="${1:-}"
     if [ -z "$BRANCH_ARG" ]; then
       echo "Usage: ./scripts/pr-workflow.sh start <branch-name>" >&2
       exit 1
@@ -61,6 +72,14 @@ case "$ACTION" in
     run_verify
     ;;
   push)
+    SKIP_VERIFY=0
+    NO_PR=0
+    for arg in "$@"; do
+      case "$arg" in
+        --skip-verify) SKIP_VERIFY=1 ;;
+        --no-pr) NO_PR=1 ;;
+      esac
+    done
     CURRENT="$(git rev-parse --abbrev-ref HEAD)"
     if [ "$CURRENT" = "main" ] || [ "$CURRENT" = "master" ] || [ -z "$CURRENT" ]; then
       echo "Refusing to push directly from '$CURRENT'. Create a feature branch first." >&2
@@ -70,23 +89,44 @@ case "$ACTION" in
       echo "No 'origin' remote is configured yet. Run: git remote add origin <repo-url>" >&2
       exit 1
     fi
-    if [ "$BRANCH_ARG" != "--skip-verify" ]; then
+    if [ "$SKIP_VERIFY" = "0" ]; then
       run_verify
     fi
     git push -u origin "$CURRENT"
-    PR_URL="$(github_compare_url "$CURRENT")"
     echo ""
     echo "Branch '$CURRENT' pushed to origin."
-    if [ -n "$PR_URL" ]; then
-      echo "Open Pull Request: $PR_URL"
-    else
-      echo "Open a Pull Request on your remote targeting 'main' for branch '${CURRENT}'."
+
+    OPENED_PR_URL=""
+    if [ "$NO_PR" = "0" ]; then
+      GH_BIN="$(resolve_gh || true)"
+      if [ -n "$GH_BIN" ]; then
+        EXISTING_URL="$("$GH_BIN" pr view "$CURRENT" --json url --jq .url 2>/dev/null || true)"
+        if [ -n "$EXISTING_URL" ]; then
+          OPENED_PR_URL="$EXISTING_URL"
+          echo "Pull Request already open: $OPENED_PR_URL"
+        else
+          CREATED_URL="$("$GH_BIN" pr create --base main --head "$CURRENT" --fill 2>/dev/null || true)"
+          if [ -n "$CREATED_URL" ]; then
+            OPENED_PR_URL="$CREATED_URL"
+            echo "Opened Pull Request: $OPENED_PR_URL"
+          fi
+        fi
+      fi
+    fi
+
+    if [ -z "$OPENED_PR_URL" ]; then
+      PR_URL="$(github_compare_url "$CURRENT")"
+      if [ -n "$PR_URL" ]; then
+        echo "Open Pull Request: $PR_URL"
+      else
+        echo "Open a Pull Request on your remote targeting 'main' for branch '${CURRENT}'."
+      fi
     fi
     ;;
   *)
     echo "Polyglot Live Desktop PR Workflow Helper"
-    echo "  start <branch-name>  Create a new feature branch from up-to-date main"
-    echo "  verify               Run check.cjs, ci-hygiene.cjs, and strict eval vs origin/main"
-    echo "  push [--skip-verify] Push current feature branch and print the GitHub PR creation URL"
+    echo "  start <branch-name>             Create a new feature branch from up-to-date main"
+    echo "  verify                          Run check.cjs, ci-hygiene.cjs, and strict eval vs origin/main"
+    echo "  push [--skip-verify] [--no-pr]  Push branch and auto-open PR via gh (or print URL)"
     ;;
 esac
