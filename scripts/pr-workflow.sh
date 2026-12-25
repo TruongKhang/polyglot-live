@@ -27,26 +27,47 @@ github_compare_url() {
   fi
 }
 
+extract_base_baseline() {
+  local out="$1"
+  local fallback="$2"
+  shift 2
+  for ref in "$@"; do
+    if git show "$ref" > "$out" 2>/dev/null && [ -s "$out" ]; then
+      echo "Comparing against $ref"
+      return 0
+    fi
+  done
+  echo "No base baseline on origin/main; comparing against $fallback"
+  cp "$fallback" "$out"
+}
+
 run_verify() {
-  echo "==> Step 1/3: Syntax checks (scripts/check.cjs)"
-  node scripts/check.cjs
+  echo "==> Step 1/4: Syntax & JSON checks (Desktop + iOS + Root)"
+  node apps/desktop/scripts/check.cjs
+  node apps/ios/scripts/check.mjs
+  node --check scripts/ci-hygiene.mjs
 
-  echo "==> Step 2/3: Repo hygiene & secret scan (scripts/ci-hygiene.cjs)"
-  node scripts/ci-hygiene.cjs
+  echo "==> Step 2/4: Repo hygiene & secret scan (scripts/ci-hygiene.mjs)"
+  node scripts/ci-hygiene.mjs
 
-  echo "==> Step 3/3: Strict zero-regression eval vs origin/main baseline"
-  TMP_BASE="$(mktemp)"
-  trap 'rm -f "$TMP_BASE"' EXIT
-  if git show origin/main:eval/baseline.json > "$TMP_BASE" 2>/dev/null && [ -s "$TMP_BASE" ]; then
-    echo "Comparing against origin/main:eval/baseline.json"
-  else
-    echo "origin/main:eval/baseline.json not found locally; comparing against eval/baseline.json"
-    cp eval/baseline.json "$TMP_BASE"
-  fi
-  node eval/run-eval.cjs --strict --baseline "$TMP_BASE" --verify-pr-baseline eval/baseline.json
-  rm -f "$TMP_BASE"
+  TMP_DESKTOP="$(mktemp)"
+  TMP_IOS="$(mktemp)"
+  trap 'rm -f "$TMP_DESKTOP" "$TMP_IOS"' EXIT
+
+  echo "==> Step 3/4: Desktop strict zero-regression eval"
+  extract_base_baseline "$TMP_DESKTOP" "apps/desktop/eval/baseline.json" \
+    "origin/main:apps/desktop/eval/baseline.json" \
+    "origin/main:eval/baseline.json"
+  node apps/desktop/eval/run-eval.cjs --strict --baseline "$TMP_DESKTOP" --verify-pr-baseline apps/desktop/eval/baseline.json
+
+  echo "==> Step 4/4: iOS strict zero-regression eval"
+  extract_base_baseline "$TMP_IOS" "apps/ios/eval/baseline.json" \
+    "origin/main:apps/ios/eval/baseline.json"
+  node apps/ios/eval/run-eval.mjs --strict --baseline "$TMP_IOS" --verify-pr-baseline apps/ios/eval/baseline.json
+
+  rm -f "$TMP_DESKTOP" "$TMP_IOS"
   trap - EXIT
-  echo "All local PR verification checks PASSED."
+  echo "All monorepo PR verification checks PASSED."
 }
 
 case "$ACTION" in
@@ -124,9 +145,9 @@ case "$ACTION" in
     fi
     ;;
   *)
-    echo "Polyglot Live Desktop PR Workflow Helper"
+    echo "Polyglot Live Monorepo PR Workflow Helper"
     echo "  start <branch-name>             Create a new feature branch from up-to-date main"
-    echo "  verify                          Run check.cjs, ci-hygiene.cjs, and strict eval vs origin/main"
+    echo "  verify                          Run checks, hygiene, and Desktop + iOS strict evals"
     echo "  push [--skip-verify] [--no-pr]  Push branch and auto-open PR via gh (or print URL)"
     ;;
 esac

@@ -1,19 +1,19 @@
-# Commercial Licensing — Polyglot Live Desktop
+# Commercial Licensing — Polyglot Live (Desktop & iOS)
 
-**Polyglot Live Desktop** is source-available under the **[Business Source License 1.1 (`BUSL-1.1`)](LICENSE)** with a built-in **4-year conversion to Apache License 2.0 (`Apache-2.0`)**.
+**Polyglot Live** (Windows Desktop & iOS) is source-available under the **[Business Source License 1.1 (`BUSL-1.1`)](LICENSE)** with a built-in **4-year conversion to Apache License 2.0 (`Apache-2.0`)**.
 
 ---
 
 ## Free Use (No Commercial License Needed)
 Under the `BUSL-1.1` terms and Additional Use Grant, you may freely:
-- Use Polyglot Live Desktop for **personal, individual, non-commercial** purposes.
+- Use Polyglot Live Desktop and Polyglot Live iOS for **personal, individual, non-commercial** purposes.
 - Copy, modify, inspect, test, and evaluate the source code in **non-production** environments.
 
 ## Commercial License Required
 You need a separate paid Commercial License from **TruongKhang (Polyglot Live)** for any of the following before a release's Change Date:
-- **B2B / Organization Production Use:** deploying Polyglot Live Desktop inside a company, team, agency, or commercial organization for business workflows.
-- **Commercial Redistribution:** bundling, reselling, white-labeling, or distributing builds for a fee or through commercial app stores / marketplaces.
-- **Hosted / Managed Service:** offering Polyglot Live Desktop (or a derivative work) as a paid SaaS, cloud, or managed translation service.
+- **B2B / Organization Production Use:** deploying Desktop or iOS builds (including MDM / enterprise deployments) inside a company, team, agency, or commercial organization.
+- **Commercial Redistribution / App Store Publishing:** bundling, reselling, white-labeling, or publishing builds to the Apple App Store, Microsoft Store, or other commercial marketplaces.
+- **Hosted / Managed Service:** offering Polyglot Live (or a derivative work) as a paid SaaS, cloud, or managed translation service.
 - **Enterprise Needs:** custom SLA, priority support, volume licensing, or private feature builds.
 
 ## Automatic Open-Source Conversion

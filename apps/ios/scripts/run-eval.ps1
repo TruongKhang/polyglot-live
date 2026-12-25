@@ -4,8 +4,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$scriptPath = Join-Path $repoRoot 'eval\run-eval.cjs'
+$appRoot = Split-Path -Parent $PSScriptRoot
+$monoRoot = Split-Path -Parent (Split-Path -Parent $appRoot)
+$scriptPath = Join-Path $appRoot 'eval\run-eval.mjs'
 
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if ($nodeCmd) {
@@ -13,9 +14,14 @@ if ($nodeCmd) {
   exit $LASTEXITCODE
 }
 
-$electronExe = Join-Path $repoRoot 'node_modules\electron\dist\electron.exe'
-if (-not (Test-Path $electronExe)) {
-  Write-Error "Neither node nor local electron.exe was found."
+$electronCandidates = @(
+  (Join-Path $appRoot 'node_modules\electron\dist\electron.exe'),
+  (Join-Path $monoRoot 'node_modules\electron\dist\electron.exe'),
+  (Join-Path $monoRoot 'apps\desktop\node_modules\electron\dist\electron.exe')
+)
+$electronExe = $electronCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $electronExe) {
+  Write-Error "Neither node nor electron.exe was found."
   exit 1
 }
 

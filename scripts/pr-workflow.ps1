@@ -23,9 +23,13 @@ function Invoke-RepoNode {
     & $nodeCmd.Source @NodeArgs
     return [int]$LASTEXITCODE
   }
-  $electronExe = Join-Path $repoRoot 'node_modules\electron\dist\electron.exe'
-  if (-not (Test-Path $electronExe)) {
-    throw "Neither node nor local electron.exe was found."
+  $electronCandidates = @(
+    (Join-Path $repoRoot 'node_modules\electron\dist\electron.exe'),
+    (Join-Path $repoRoot 'apps\desktop\node_modules\electron\dist\electron.exe')
+  )
+  $electronExe = $electronCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $electronExe) {
+    throw "Neither node nor electron.exe was found."
   }
   $env:ELECTRON_RUN_AS_NODE = '1'
   $argStr = ($NodeArgs | ForEach-Object {
@@ -59,31 +63,57 @@ function Get-GitHubCompareUrl {
   return $null
 }
 
-function Invoke-Verify {
-  Write-Host '==> Step 1/3: Syntax checks (scripts/check.cjs)' -ForegroundColor Cyan
-  $c1 = Invoke-RepoNode @('scripts/check.cjs')
-  if ($c1 -ne 0) { exit $c1 }
+function Get-BaseBaselineTempFile {
+  param(
+    [string[]]$GitRefs,
+    [string]$FallbackFile,
+    [string]$Prefix
+  )
+  $tmpBase = Join-Path ([System.IO.Path]::GetTempPath()) ("${Prefix}-" + [System.Guid]::NewGuid().ToString('N') + ".json")
+  foreach ($ref in $GitRefs) {
+    cmd /c "git show `"$ref`" > `"$tmpBase`" 2>nul"
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $tmpBase) -and (Get-Item $tmpBase).Length -gt 0) {
+      Write-Host "Comparing against $ref"
+      return $tmpBase
+    }
+  }
+  Write-Host "No base baseline on origin/main; comparing against $FallbackFile"
+  Copy-Item -Path $FallbackFile -Destination $tmpBase -Force
+  return $tmpBase
+}
 
-  Write-Host '==> Step 2/3: Repo hygiene & secret scan (scripts/ci-hygiene.cjs)' -ForegroundColor Cyan
-  $c2 = Invoke-RepoNode @('scripts/ci-hygiene.cjs')
+function Invoke-Verify {
+  Write-Host '==> Step 1/4: Syntax & JSON checks (Desktop + iOS + Root)' -ForegroundColor Cyan
+  $c1 = Invoke-RepoNode @('apps/desktop/scripts/check.cjs')
+  if ($c1 -ne 0) { exit $c1 }
+  $c1b = Invoke-RepoNode @('apps/ios/scripts/check.mjs')
+  if ($c1b -ne 0) { exit $c1b }
+  $c1c = Invoke-RepoNode @('--check', 'scripts/ci-hygiene.mjs')
+  if ($c1c -ne 0) { exit $c1c }
+
+  Write-Host '==> Step 2/4: Repo hygiene & secret scan (scripts/ci-hygiene.mjs)' -ForegroundColor Cyan
+  $c2 = Invoke-RepoNode @('scripts/ci-hygiene.mjs')
   if ($c2 -ne 0) { exit $c2 }
 
-  Write-Host '==> Step 3/3: Strict zero-regression eval vs origin/main baseline' -ForegroundColor Cyan
-  $tmpBase = Join-Path ([System.IO.Path]::GetTempPath()) ("polyglot-desktop-main-baseline-" + [System.Guid]::NewGuid().ToString('N') + ".json")
+  Write-Host '==> Step 3/4: Desktop strict zero-regression eval' -ForegroundColor Cyan
+  $tmpDesktop = Get-BaseBaselineTempFile -GitRefs @('origin/main:apps/desktop/eval/baseline.json', 'origin/main:eval/baseline.json') -FallbackFile 'apps/desktop/eval/baseline.json' -Prefix 'polyglot-desktop-base'
   try {
-    cmd /c "git show origin/main:eval/baseline.json > `"$tmpBase`" 2>nul"
-    if ($LASTEXITCODE -eq 0 -and (Test-Path $tmpBase) -and (Get-Item $tmpBase).Length -gt 0) {
-      Write-Host "Comparing against origin/main:eval/baseline.json"
-    } else {
-      Write-Host "origin/main:eval/baseline.json not found locally; comparing against eval/baseline.json"
-      Copy-Item -Path 'eval/baseline.json' -Destination $tmpBase -Force
-    }
-    $c3 = Invoke-RepoNode @('eval/run-eval.cjs', '--strict', '--baseline', $tmpBase, '--verify-pr-baseline', 'eval/baseline.json')
+    $c3 = Invoke-RepoNode @('apps/desktop/eval/run-eval.cjs', '--strict', '--baseline', $tmpDesktop, '--verify-pr-baseline', 'apps/desktop/eval/baseline.json')
     if ($c3 -ne 0) { exit $c3 }
   } finally {
-    if (Test-Path $tmpBase) { Remove-Item $tmpBase -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $tmpDesktop) { Remove-Item $tmpDesktop -Force -ErrorAction SilentlyContinue }
   }
-  Write-Host 'All local PR verification checks PASSED.' -ForegroundColor Green
+
+  Write-Host '==> Step 4/4: iOS strict zero-regression eval' -ForegroundColor Cyan
+  $tmpIos = Get-BaseBaselineTempFile -GitRefs @('origin/main:apps/ios/eval/baseline.json') -FallbackFile 'apps/ios/eval/baseline.json' -Prefix 'polyglot-ios-base'
+  try {
+    $c4 = Invoke-RepoNode @('apps/ios/eval/run-eval.mjs', '--strict', '--baseline', $tmpIos, '--verify-pr-baseline', 'apps/ios/eval/baseline.json')
+    if ($c4 -ne 0) { exit $c4 }
+  } finally {
+    if (Test-Path $tmpIos) { Remove-Item $tmpIos -Force -ErrorAction SilentlyContinue }
+  }
+
+  Write-Host 'All monorepo PR verification checks PASSED.' -ForegroundColor Green
 }
 
 switch ($Action) {
@@ -173,9 +203,9 @@ switch ($Action) {
   }
 
   default {
-    Write-Host 'Polyglot Live Desktop PR Workflow Helper'
-    Write-Host '  start <branch-name>                       Create a new feature branch from up-to-date main'
-    Write-Host '  verify                                    Run check.cjs, ci-hygiene.cjs, and strict eval vs origin/main'
+    Write-Host 'Polyglot Live Monorepo PR Workflow Helper'
+    Write-Host '  start <branch-name>                          Create a new feature branch from up-to-date main'
+    Write-Host '  verify                                       Run checks, hygiene, and Desktop + iOS strict evals'
     Write-Host '  push [-SkipVerify] [-NoPr] [-Title] [-Body]  Push branch and auto-open PR via gh (or print URL)'
   }
 }
