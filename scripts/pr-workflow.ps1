@@ -6,6 +6,9 @@ param(
   [Parameter(Position = 1)]
   [string]$BranchName = '',
 
+  [string]$Title = '',
+  [string]$Body = '',
+  [switch]$NoPr,
   [switch]$SkipVerify
 )
 
@@ -32,6 +35,14 @@ function Invoke-RepoNode {
   $code = $LASTEXITCODE
   foreach ($line in $output) { Write-Host $line }
   return [int]$code
+}
+
+function Resolve-GhCommand {
+  $pluginGh = Join-Path $env:USERPROFILE '.gemini\config\plugins\github\skills\github\scripts\gh.cmd'
+  if (Test-Path $pluginGh) { return $pluginGh }
+  $cmd = Get-Command gh -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  return $null
 }
 
 function Get-GitHubCompareUrl {
@@ -122,20 +133,49 @@ switch ($Action) {
     }
     git push -u origin $current
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $prUrl = Get-GitHubCompareUrl -Branch $current
+
     Write-Host ''
     Write-Host "Branch '$current' pushed to origin." -ForegroundColor Green
-    if ($prUrl) {
-      Write-Host "Open Pull Request: $prUrl" -ForegroundColor Yellow
-    } else {
-      Write-Host "Open a Pull Request on your remote targeting 'main' for branch '${current}'." -ForegroundColor Yellow
+
+    $openedPrUrl = $null
+    if (-not $NoPr) {
+      $ghCmd = Resolve-GhCommand
+      if ($ghCmd) {
+        $existingUrl = (& $ghCmd pr view $current --json url --jq .url 2>$null)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingUrl)) {
+          $openedPrUrl = $existingUrl.Trim()
+          Write-Host "Pull Request already open: $openedPrUrl" -ForegroundColor Yellow
+        } else {
+          if (-not [string]::IsNullOrWhiteSpace($Title)) {
+            $prBody = if (-not [string]::IsNullOrWhiteSpace($Body)) { $Body } else { "Automated PR for ``$current``." }
+            $created = (& $ghCmd pr create --base main --head $current --title $Title --body $prBody 2>&1)
+          } else {
+            $created = (& $ghCmd pr create --base main --head $current --fill 2>&1)
+          }
+          if ($LASTEXITCODE -eq 0) {
+            $openedPrUrl = ($created | Select-Object -Last 1).ToString().Trim()
+            Write-Host "Opened Pull Request: $openedPrUrl" -ForegroundColor Green
+          } else {
+            Write-Host "Could not auto-create PR via gh ($($created -join ' '))." -ForegroundColor DarkYellow
+          }
+        }
+      }
+    }
+
+    if (-not $openedPrUrl) {
+      $prUrl = Get-GitHubCompareUrl -Branch $current
+      if ($prUrl) {
+        Write-Host "Open Pull Request: $prUrl" -ForegroundColor Yellow
+      } else {
+        Write-Host "Open a Pull Request on your remote targeting 'main' for branch '${current}'." -ForegroundColor Yellow
+      }
     }
   }
 
   default {
     Write-Host 'Polyglot Live Desktop PR Workflow Helper'
-    Write-Host '  start <branch-name>  Create a new feature branch from up-to-date main'
-    Write-Host '  verify               Run check.cjs, ci-hygiene.cjs, and strict eval vs origin/main'
-    Write-Host '  push [-SkipVerify]   Push current feature branch and print the GitHub PR creation URL'
+    Write-Host '  start <branch-name>                       Create a new feature branch from up-to-date main'
+    Write-Host '  verify                                    Run check.cjs, ci-hygiene.cjs, and strict eval vs origin/main'
+    Write-Host '  push [-SkipVerify] [-NoPr] [-Title] [-Body]  Push branch and auto-open PR via gh (or print URL)'
   }
 }
