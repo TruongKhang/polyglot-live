@@ -1,70 +1,134 @@
-# Polyglot Live
+<div align="center">
+  <img src="src/ui/mark.svg" width="80" height="80" alt="Polyglot Live Logo" />
 
-A Windows desktop app that listens to a multilingual conversation and displays translated captions in real time. Google Gemini streams the translation into a configurable target language, paired with your choice of free Speech-to-Text (STT) services.
+  <h1>Polyglot Live</h1>
 
-## Speech-to-Text options (Free tiers)
+  <p><strong>Real-time multilingual captions, room-range audio capture, offline diarized refinement, and multi-level AI summaries — on Windows &amp; iOS.</strong></p>
 
-1. **Gemini Live Streaming (Default — Free tier, single API key)**
-   Streams live audio over WebSocket (`gemini-transcribe-live-1`) using your same [Google AI Studio](https://aistudio.google.com/) Gemini API key so words and live translations appear while you speak. Automatically falls back to **Gemini Audio** if Live WebSocket access is unavailable on a key.
-2. **Gemini Audio (Free tier, single API key)**
-   Uses `gemini-3.6-flash` with adaptive local Voice Activity Detection (VAD) to transcribe and stream translations in a single call on natural pauses.
-3. **Groq Whisper (Free daily tier)**
-   Uses `whisper-large-v3-turbo` via [Groq Console](https://console.groq.com/) (free daily tier, no credit card required) with local VAD segmentation.
-4. **Deepgram Nova-3 ($200 free credit)**
-   Uses WebSocket streaming for sub-second interim captions and speaker labels via [Deepgram Console](https://console.deepgram.com/) ($200 free signup credit, no credit card required). For Korean speech on Deepgram Nova-3, choose **Korean** as the Spoken Language rather than **Auto-detect**.
+  <p>
+    <a href="https://github.com/TruongKhang/polyglot-live/actions/workflows/eval.yml">
+      <img src="https://github.com/TruongKhang/polyglot-live/actions/workflows/eval.yml/badge.svg" alt="CI &amp; Eval Status" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%C2%B7%20Electron-0f766e" alt="Windows 10/11 Electron" />
+    <img src="https://img.shields.io/badge/Languages-34%20Languages-2563eb" alt="34 Languages" />
+    <a href="https://github.com/TruongKhang/polyglot-live-ios">
+      <img src="https://img.shields.io/badge/Companion-iOS%20App%20(iPhone%2013--17)-111827" alt="Polyglot Live iOS" />
+    </a>
+  </p>
 
-## Install and use
+  <p>
+    <a href="#why-polyglot-live">Why Polyglot Live</a> ·
+    <a href="#speech-to-text-providers">STT Providers</a> ·
+    <a href="#60-second-quick-start">Quick Start</a> ·
+    <a href="#ecosystem">Ecosystem</a> ·
+    <a href="#engineering--quality-bar">Quality &amp; Eval</a> ·
+    <a href="#license">License</a>
+  </p>
+</div>
 
-1. Open **Polyglot Live** (or run from source with Electron).
-2. Open **Connect your APIs**. Click **Get free Gemini key ↗** to create a key at [Google AI Studio](https://aistudio.google.com/apikey), paste it into **Gemini API key**, and choose your **Speech-to-text service** (**Gemini Live Streaming** is selected by default).
-3. Choose **Save & test**, then close settings. Keys are remembered automatically using Windows DPAPI encryption unless unchecked.
-4. Choose **Spoken language** (e.g., Korean or Auto-detect) and **Translate into** (e.g., English), then click **Start listening** (**Ctrl+P** or **Ctrl+Enter**) whenever you are ready to begin.
-5. Use **Pause / Resume** (**Ctrl+P**) anytime: clicking **Pause** immediately finalizes and translates what you just spoke and mutes capture until you click **Resume**.
-6. Click **End** when finished to close the conversation, save it to **History**, and open the **Summary** page — with a **View full script** toggle to inspect the full bilingual transcript.
-7. Open **History** in the sidebar anytime to search and revisit past conversation summaries and scripts, or click **New conversation** to set up a new language pair and start fresh when ready.
+---
 
-## Behavior
+**Polyglot Live** turns any live meeting, lecture, interview, or cross-language conversation into clean, readable bilingual paragraphs — powered by Google Gemini and your choice of real-time speech-to-text engines, with **zero middleman servers** and **full local privacy**.
 
-- Microphone audio is captured as mono 16-bit PCM at 16 kHz in 64 ms packets.
-- **Gemini Live Streaming** (`gemini-transcribe-live-1`) and **Deepgram Nova-3** stream audio continuously over WebSocket, requesting interim Gemini translations as you speak and finalizing each turn automatically—or immediately when you press **Pause**.
-- **Gemini Audio** (`gemini-3.6-flash`) and **Groq Whisper** detect speech boundaries with adaptive local VAD and stream translations via Gemini SSE.
-- **Presentation view** shows large translated captions. The pin button keeps the app above other windows.
-- Export bilingual text (TXT), JSON, or translated SRT subtitles.
+Built for real conference rooms and everyday workflows: quiet speakers across the table, noisy backgrounds, fast code-switching, long hour-plus meetings, and post-meeting review.
 
-## Privacy and credentials
+---
 
-Audio is sent directly from the app to your selected speech-to-text provider (Google Gemini, Groq, or Deepgram). Recognized speech and up to five earlier segments are sent to Google Gemini (`generativelanguage.googleapis.com`) over HTTPS for translation. Provider free-tier retention and rate-limit policies apply.
+## Why Polyglot Live?
 
-When **Remember API keys** is enabled, Electron `safeStorage` encrypts the keys using Windows DPAPI under the signed-in Windows user (`%APPDATA%\polyglot-live\settings.json`). Otherwise keys are kept only in memory. **Forget keys** removes the saved credentials.
+| Feature | What It Delivers |
+| --- | --- |
+| **Smooth Paragraph-First Live Translation** | Editorial bilingual paragraphs instead of choppy word-by-word boxes. **`LocalAgreement-2`** prefix stabilization prevents flickering rewrites, rolling context refines phrasing, and auto-scroll pauses cleanly whenever you scroll up (**Jump to latest ↓**). |
+| **Hears Across the Room (Far-Field DSP)** | Zero-dependency pure-JS **256-pt STFT Wiener denoiser**, spectral-flatness VAD, and **Voice-Aware Adaptive AGC** (up to **+21.6 dB** lift with a `tanh` soft limiter). Switch instantly between **Voice focus**, **Room / Far-field**, and **Raw dialogue**. |
+| **Source-Locked Hygiene (No Foreign-Language Bleed)** | Source-locked streaming ASR paired with multi-layer anti-hallucination and non-speech/music filters keeps meeting scripts clean — even during silence, hum, clicks, or background audio. |
+| **Studio-Grade Offline Refinement from Saved Audio** | Every conversation records local WAV audio. Click **Improve script from audio** to run a **2-stage offline pipeline** (verbatim speaker-diarized transcription → full-context dialogue translation), with 1-click **Restore original** safety. |
+| **Multi-Level AI Summaries** | Switch instantaneously between **Brief**, **Standard**, and **Detailed** summaries with hierarchical map-reduce chunking (up to **160,000 characters**), timestamped topic breakdowns, action items, open questions, and Markdown copy. |
+| **Privacy-First BYOK + Cross-Device Google Drive Sync** | Direct client-to-API calls — your audio never touches a third-party server. Keys are encrypted locally with **Windows DPAPI** (`safeStorage`). Optional **PKCE Google Drive sync** keeps transcripts and on-demand audio synced between Windows and iPhone inside **your own** Google Drive. |
 
-Environment variables `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `GROQ_API_KEY`, and `DEEPGRAM_API_KEY` may also supply keys in the main process.
+---
 
-## Develop or rebuild
+## Speech-to-Text Providers
+
+Bring your own key (**BYOK**) — start free with a single [Google AI Studio](https://aistudio.google.com/apikey) Gemini key, or swap in your preferred STT engine anytime:
+
+| Provider | Best For | Tier / Cost | Highlights |
+| --- | --- | --- | --- |
+| **Gemini Live Streaming** *(Default)* | Best accuracy &amp; source-locked meetings | Free tier · 1 key | Real-time `gemini-transcribe-live-1` WebSocket + Gemini SSE translation + sticky failover |
+| **Gemini Live Translate** *(Experimental)* | Single-hop auto-detect speech-to-translation | Free tier · 1 key | `gemini-4-live-translate` direct audio-to-target translation; cascades cleanly on fallback |
+| **Gemini Audio** | Pause-based single-call reliability | Free tier · 1 key | Adaptive local VAD + `gemini-3.6-flash` single-pass transcription &amp; translation |
+| **Groq Whisper** | Fast open-weight Whisper transcription | Free daily tier | `whisper-large-v3-turbo` with local VAD and `no_speech_prob` filtering |
+| **Deepgram Nova-3** | Sub-second streaming &amp; speaker labels | $200 free credit | Low-latency WebSocket streaming; select source language explicitly for Korean |
+| **Soniox Real-Time** | Unified multilingual code-switching | Paid API | `stt-rt-v6` unified STT + translation with diarization |
+
+---
+
+## 60-Second Quick Start
+
+1. **Launch Polyglot Live** (Windows installer or run from source below).
+2. Click **Connect your APIs** (or the top-right status pill) → click **Get free Gemini key ↗** → paste your key → **Save &amp; test**.
+   - Keys are encrypted locally with Windows DPAPI (`%APPDATA%\polyglot-live\settings.json`) and never leave your machine in plaintext.
+3. Choose **Spoken language** (34 supported languages or **Auto-detect**), **Translate into**, and **Listening range** (**Voice focus** for desk/mic, **Room / Far-field** for across-the-room meetings).
+4. Click **Start listening** (`Ctrl+P` or `Ctrl+Enter`).
+   - Hit **Pause** (`Ctrl+P`) anytime to immediately finalize and translate what was just spoken.
+   - Open **Presentation view** for large audience-friendly captions or pin the window on top.
+5. Click **End** to save to searchable **History** and open the **Brief / Standard / Detailed** summary page.
+   - Optionally click **Improve script from audio** for speaker-diarized offline refinement, or export to **TXT**, **SRT**, or **JSON**.
+
+---
+
+## Ecosystem
+
+| Platform | Repository | Highlights |
+| --- | --- | --- |
+| **Windows 10/11 Desktop** | [TruongKhang/polyglot-live](https://github.com/TruongKhang/polyglot-live) | Electron desktop app, NSIS installer, DPAPI key encryption, always-on-top &amp; Presentation view |
+| **iOS (iPhone 13–17)** | [TruongKhang/polyglot-live-ios](https://github.com/TruongKhang/polyglot-live-ios) | Capacitor 7 + native Swift `AVAudioSession` &amp; Keychain, omnidirectional Far-Field capture, Share Sheet export, Safari PWA fallback |
+
+Both apps share 100% DSP, hygiene, offline-refinement, summarization, and evaluation parity — and sync seamlessly via optional **Google Drive Sync** (see [docs/GOOGLE_DRIVE_SETUP.md](docs/GOOGLE_DRIVE_SETUP.md)).
+
+---
+
+## Engineering &amp; Quality Bar
+
+Every pull request is gated by a **2-layer automated evaluation suite** and **strict zero-regression CI (`maxDrop = 0`)**:
+
+- **Part 1 — CI Regression Gate (`PASS / FAIL`):** 8 deterministic suites covering Far-Field DSP (6 real-room gates), STT Hygiene &amp; Anti-Hallucination (28 regression + 2 blip cases), Live Streaming Pipeline, Offline 2-Stage Refinement, Multi-Level Summarization, History/Audio/Export, Drive Sync &amp; Security, and UI/IPC Parity + full unit tests.
+- **Part 2 — Continuous Capability Benchmark (`0–100`):** Tracks honest headroom on hard stress tests (`acoustic_headroom`: `-15 dB` ultra-far-field, `250 ms` handoff, `200 ms` quiet replies, `120 BPM` beat immunity) and an untouched 24-case adversarial holdout (`unseen_hygiene_holdout`).
+- **Part 3 — Optional Live Real-Audio AI Eval (`--live`):** Runs real Gemini end-to-end with CER, Diarization Turn-Boundary F1, Timestamp MAE, chrF 4-gram F1, and Gemini rubric/fact-checklist judges (reads `process.env.GEMINI_API_KEY` only).
+
+Documentation:
+- [Evaluation Guide](docs/EVAL_GUIDE.md)
+- [Google Drive Sync Setup](docs/GOOGLE_DRIVE_SETUP.md)
+- [Contributing &amp; PR Workflow](CONTRIBUTING.md)
+
+---
+
+## Develop or Rebuild from Source
 
 ```powershell
+# Install dependencies & launch
 pnpm install
 node node_modules/electron/install.js
 pnpm start
-pnpm check
-pnpm test
+
+# Build Windows NSIS installer (.exe)
 pnpm dist
+
+# Feature branch & strict CI verification helper
+powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 start feat/my-change
+powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 verify
+powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 push
 ```
 
-Source structure:
+---
 
-- `src/main.cjs`: native window, microphone permissions, encrypted settings, history/summarization IPC, export dialogs, and restricted IPC bridge.
-- `src/history.cjs`: persistent local conversation history store (`history.json`) with atomic writes and schema validation.
-- `src/vad.cjs`: adaptive energy-based Voice Activity Detector and RIFF/WAVE PCM encoder.
-- `src/speech.cjs`: multi-provider STT session (Gemini Live Streaming, Gemini Audio, Groq Whisper, Deepgram Nova-3), pause-flush/resume-reconnect, live source switching, and translation queue.
-- `src/core.cjs`: Gemini SSE streaming translation, single-pass audio+translation streaming, Groq STT REST helper, bounded translation queue, settings validation, and transcript export.
-- `src/preload.cjs`: restricted bridge between the isolated screen and main process.
-- `src/ui/`: local interface and 64 ms AudioWorklet microphone capture.
-- `test/`: unit tests using simulated provider responses without paid API calls.
+## Privacy &amp; Security
 
-## API references
+- **Direct connections:** Audio streams directly from your device to your chosen STT provider (Google Gemini, Groq, Deepgram, or Soniox). Transcripts are sent directly to Google Gemini (`generativelanguage.googleapis.com`) for translation and summarization.
+- **Encrypted credentials:** API keys and Google Drive tokens are encrypted with Windows DPAPI (`safeStorage`) when **Remember API keys** is enabled, or kept in memory only.
+- **User-owned cloud:** Google Drive sync is completely optional, uses OAuth 2.0 PKCE, and stores files solely in a visible `Polyglot Live` folder in your own Drive.
 
-- [Google Gemini Live API (`BidiGenerateContent` & `gemini-transcribe-live-1`)](https://ai.google.dev/gemini-api/docs/live)
-- [Google Gemini API (`streamGenerateContent` & `generateContent`)](https://ai.google.dev/api/generate-content)
-- [Groq Whisper Speech-to-Text API](https://console.groq.com/docs/speech-to-text)
-- [Deepgram Nova-3 live audio protocol](https://developers.deepgram.com/reference/speech-to-text/listen-streaming)
-- [Electron encrypted credential storage](https://www.electronjs.org/docs/latest/api/safe-storage)
+---
+
+## License
+
+Currently licensed under the [MIT License](LICENSE).
