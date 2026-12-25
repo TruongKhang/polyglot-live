@@ -14,6 +14,9 @@
     <a href="https://github.com/TruongKhang/polyglot-live-ios">
       <img src="https://img.shields.io/badge/Companion-iOS%20App%20(iPhone%2013--17)-111827" alt="Polyglot Live iOS" />
     </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-BSL--1.1-f59e0b" alt="License: BSL-1.1" />
+    </a>
   </p>
 
   <p>
@@ -131,4 +134,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 push
 
 ## License
 
-Currently licensed under the [MIT License](LICENSE).
+Licensed under the **[Business Source License 1.1 (`BUSL-1.1`)](LICENSE)** — free for **personal, individual non-commercial use** and non-production development, testing, and evaluation.
+
+- **Commercial / B2B production use**, paid redistribution (including commercial app stores/marketplaces), or offering Polyglot Live as a hosted/commercial service requires a separate **[Commercial License](COMMERCIAL_LICENSE.md)**.
+- **Open-source conversion:** Each release automatically converts to **Apache License 2.0 (`Apache-2.0`)** on **2030-12-25** (or 4 years from its first public distribution under BSL 1.1, whichever comes first).
