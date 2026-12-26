@@ -17,9 +17,10 @@ Always branch from up-to-date `main` (never commit directly to `main`):
 # 1. Start a fresh branch from origin/main
 powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 start feat/my-feature
 
-# 2. Implement changes + tests (keep apps/desktop and apps/ios in parity)
+# 2. Implement changes + tests (edit shared logic once in packages/core/ or packages/eval/)
+node scripts/sync-shared.mjs   # only needed when editing packages/core/*.mjs
 
-# 3. Verify locally (Desktop + iOS + Root checks, hygiene scan, both strict evals vs origin/main)
+# 3. Verify locally (Desktop + iOS + Packages checks, sync drift check, hygiene scan, both strict evals vs origin/main)
 powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 verify
 
 # 4. If capability scores genuinely improved, ratchet baselines upward & re-verify
@@ -43,7 +44,7 @@ git add -A && git commit -m "feat: describe your change"
 ```
 
 ## 3. What CI Checks on Every PR
-1. **`Code & Unit Checks`** (`.github/workflows/eval.yml`) — installs `ws`, runs syntax/JSON checks for Desktop + iOS + root, `node scripts/ci-hygiene.mjs`, Desktop unit tests, and iOS unit tests.
+1. **`Code & Unit Checks`** (`.github/workflows/eval.yml`) — installs `ws`, runs syntax/JSON checks for Desktop + iOS + packages + root, verifies `node scripts/sync-shared.mjs --check`, runs `node scripts/ci-hygiene.mjs`, Desktop unit tests, and iOS unit tests.
 2. **`Eval Gate (No Regressions)`** (`.github/workflows/eval.yml`) — extracts `origin/main` baselines for both apps, runs strict `maxDrop = 0` + ratchet-integrity checks for **Desktop and iOS**, uploads all report artifacts, and posts a single combined **Eval Scorecard** comment on the PR.
 3. **`Build Unsigned iOS IPA (iPhone 13-17)`** (`.github/workflows/build-ios-ipa.yml`) — runs only when `apps/ios/**`, `packages/**`, or the workflow file changes, producing `PolyglotLive-unsigned.ipa` on `macos-latest`.
 

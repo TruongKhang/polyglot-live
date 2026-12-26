@@ -1,3 +1,5 @@
+// AUTO-GENERATED FROM packages/core/audio-worklet.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/audio-worklet.mjs and run: node scripts/sync-shared.mjs
 /* Capture mono PCM in 64 ms packets with STFT decision-directed Wiener denoiser + voice gate. */
 const FFT_SIZE = 256;
 const FFT_HALF = FFT_SIZE >> 1;
@@ -602,6 +604,11 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
         }
       };
     }
+
+    get noiseMode() { return this.core.noiseMode; }
+    get currentGain() { return this.core.currentGain; }
+    get ffCurrentGain() { return this.core.ffCurrentGain; }
+    get ffAgcGain() { return this.core.ffAgcGain; }
 
     process(inputs) {
       const channel = inputs[0]?.[0];

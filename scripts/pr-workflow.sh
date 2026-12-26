@@ -42,25 +42,28 @@ extract_base_baseline() {
 }
 
 run_verify() {
-  echo "==> Step 1/4: Syntax & JSON checks (Desktop + iOS + Root)"
+  echo "==> Step 1/5: Syntax & JSON checks (Desktop + iOS + Packages + Root)"
   node apps/desktop/scripts/check.cjs
   node apps/ios/scripts/check.mjs
-  node --check scripts/ci-hygiene.mjs
+  node scripts/check-packages.mjs
 
-  echo "==> Step 2/4: Repo hygiene & secret scan (scripts/ci-hygiene.mjs)"
+  echo "==> Step 2/5: Verify shared core sync (scripts/sync-shared.mjs --check)"
+  node scripts/sync-shared.mjs --check
+
+  echo "==> Step 3/5: Repo hygiene & secret scan (scripts/ci-hygiene.mjs)"
   node scripts/ci-hygiene.mjs
 
   TMP_DESKTOP="$(mktemp)"
   TMP_IOS="$(mktemp)"
   trap 'rm -f "$TMP_DESKTOP" "$TMP_IOS"' EXIT
 
-  echo "==> Step 3/4: Desktop strict zero-regression eval"
+  echo "==> Step 4/5: Desktop strict zero-regression eval"
   extract_base_baseline "$TMP_DESKTOP" "apps/desktop/eval/baseline.json" \
     "origin/main:apps/desktop/eval/baseline.json" \
     "origin/main:eval/baseline.json"
   node apps/desktop/eval/run-eval.cjs --strict --baseline "$TMP_DESKTOP" --verify-pr-baseline apps/desktop/eval/baseline.json
 
-  echo "==> Step 4/4: iOS strict zero-regression eval"
+  echo "==> Step 5/5: iOS strict zero-regression eval"
   extract_base_baseline "$TMP_IOS" "apps/ios/eval/baseline.json" \
     "origin/main:apps/ios/eval/baseline.json"
   node apps/ios/eval/run-eval.mjs --strict --baseline "$TMP_IOS" --verify-pr-baseline apps/ios/eval/baseline.json

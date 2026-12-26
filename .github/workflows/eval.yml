@@ -36,11 +36,14 @@ jobs:
       - name: Install Desktop runtime dependencies (ws)
         run: npm --prefix apps/desktop install --omit=dev --no-audit --no-fund --no-package-lock
 
-      - name: Run syntax & JSON checks (Desktop + iOS + Root)
+      - name: Run syntax & JSON checks (Desktop + iOS + Packages + Root)
         run: |
           node apps/desktop/scripts/check.cjs
           node apps/ios/scripts/check.mjs
-          node --check scripts/ci-hygiene.mjs
+          node scripts/check-packages.mjs
+
+      - name: Verify shared core files are synced (no drift)
+        run: node scripts/sync-shared.mjs --check
 
       - name: Run repo hygiene & secret scan
         run: node scripts/ci-hygiene.mjs

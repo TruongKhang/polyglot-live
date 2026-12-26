@@ -1,3 +1,5 @@
+// AUTO-GENERATED FROM packages/core/drive-sync.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/drive-sync.mjs and run: node scripts/sync-shared.mjs
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const ROOT_FOLDER_NAME = 'Polyglot Live';
 const CONVERSATIONS_FOLDER_NAME = 'conversations';
@@ -157,6 +159,12 @@ function randomHex(byteCount = 8) {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
+function asBytes(u8) {
+  return typeof Buffer !== 'undefined' && typeof Buffer.from === 'function'
+    ? Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength)
+    : u8;
+}
+
 function buildMultipartBody(metadata, contentBytes, contentType) {
   const boundary = `polyglot-${randomHex(8)}`;
   const part1 = utf8Encoder.encode(
@@ -167,7 +175,7 @@ function buildMultipartBody(metadata, contentBytes, contentType) {
   const part3 = utf8Encoder.encode(`\r\n--${boundary}--`);
   return {
     contentType: `multipart/related; boundary=${boundary}`,
-    body: concatBytes([part1, part2, part3]),
+    body: asBytes(concatBytes([part1, part2, part3])),
   };
 }
 
@@ -385,7 +393,7 @@ class GoogleDriveClient {
     if (!res.ok) throw await this.parseError(res, 'Could not download audio from Drive.');
     const bytes = new Uint8Array(await res.arrayBuffer());
     onProgress?.({ downloadedBytes: bytes.byteLength, totalBytes: bytes.byteLength, percent: 100 });
-    return bytes;
+    return asBytes(bytes);
   }
 
   async trashFile(fileId) {
@@ -567,7 +575,8 @@ class DriveSyncManager {
     if (typeof this.audioStore.get === 'function') {
       const entry = await Promise.resolve(this.audioStore.get(id));
       if (!entry) return null;
-      return { bytes: entry.bytes, mimeType: entry.meta?.mimeType || 'audio/wav', ext: entry.meta?.ext || 'wav', meta: entry.meta };
+      const rawBytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes || 0);
+      return { bytes: asBytes(rawBytes), mimeType: entry.meta?.mimeType || 'audio/wav', ext: entry.meta?.ext || 'wav', meta: entry.meta };
     }
     return null;
   }

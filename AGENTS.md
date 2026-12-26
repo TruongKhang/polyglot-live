@@ -8,11 +8,15 @@ Workspace instructions for Antigravity and coding agents working in this monorep
   - `apps/ios/` — **iOS app** (`com.polyglotlive.ios`): Capacitor 7 (SPM) + native Swift (`AVAudioSession`, Keychain, `ASWebAuthenticationSession`) + Safari PWA fallback targeting **iPhone 13–17** (`iOS 15.0+`).
 
 ## Repository Layout
-- `apps/desktop/` — Electron `src/`, `test/`, `eval/`, `docs/`, `build/`, `scripts/`, `package.json`.
-- `apps/ios/` — Capacitor/PWA `www/`, native Xcode `ios/`, `test/`, `eval/`, `docs/`, `scripts/`, `capacitor.config.json`, `package.json`.
-- `scripts/` — unified `ci-hygiene.mjs`, `pr-workflow.ps1`, and `pr-workflow.sh`.
-- `.github/workflows/` — `eval.yml` (Desktop + iOS strict CI & eval) and `build-ios-ipa.yml` (path-filtered unsigned `.ipa` build on `macos-latest`).
+- `packages/core/` — **single source of truth** for platform-agnostic ESM modules (`core.mjs`, `vad.mjs`, `speech.mjs`, `drive-sync.mjs`, `audio-dsp.mjs`, `audio-worklet.mjs`).
+- `packages/eval/` — **single source of truth** for shared evaluation modules (`scoring.mjs`, `cases.mjs`, `references.mjs`, `live-eval.mjs`).
+- `apps/desktop/` — Electron `src/` (thin CJS shims into `packages/core` + Electron main/UI), `test/`, `eval/`, `docs/`, `build/`, `scripts/`, `package.json`.
+- `apps/ios/` — Capacitor/PWA `www/` (generated core copies + iOS UI/storage/bridge), native Xcode `ios/`, `test/`, `eval/`, `docs/`, `scripts/`, `capacitor.config.json`, `package.json`.
+- `scripts/` — unified `sync-shared.mjs`, `check-packages.mjs`, `ci-hygiene.mjs`, `pr-workflow.ps1`, and `pr-workflow.sh`.
+- `.github/workflows/` — `eval.yml` (Desktop + iOS strict CI & eval + sync drift check) and `build-ios-ipa.yml` (path-filtered unsigned `.ipa` build on `macos-latest`).
 - Root `LICENSE` (`BUSL-1.1`), `COMMERCIAL_LICENSE.md`, `README.md`, `CONTRIBUTING.md`, `package.json`, `pnpm-workspace.yaml`.
+
+> **Single Source of Truth Rule:** Never hand-edit generated copies in `apps/ios/www/js/{core,vad,speech,drive-sync,audio-dsp,audio-worklet}.js` or `apps/desktop/src/ui/{audio-dsp,audio-worklet}.js`. Edit `packages/core/*.mjs` and run `node scripts/sync-shared.mjs`. CI enforces `node scripts/sync-shared.mjs --check`.
 
 ## Core Commands (From Monorepo Root)
 - Syntax & JSON checks (Desktop + iOS + Root):

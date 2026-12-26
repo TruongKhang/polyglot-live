@@ -1,3 +1,11 @@
+// AUTO-GENERATED FROM packages/core/vad.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/vad.mjs and run: node scripts/sync-shared.mjs
+function asBytes(u8) {
+  return typeof Buffer !== 'undefined' && typeof Buffer.from === 'function'
+    ? Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength)
+    : u8;
+}
+
 function toUint8Array(input) {
   if (input instanceof Uint8Array) {
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -58,7 +66,7 @@ function encodeWav(pcmBytes, sampleRate = 16000, channels = 1) {
   view.setUint32(40, dataSize, true);
 
   out.set(pcm, 44);
-  return out;
+  return asBytes(out);
 }
 
 function makeHighpassBiquad(cutoffHz, sampleRate, q = Math.SQRT1_2) {

@@ -1,3 +1,5 @@
+// AUTO-GENERATED FROM packages/core/speech.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/speech.mjs and run: node scripts/sync-shared.mjs
 import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_POLISH_MODEL,
@@ -25,6 +27,12 @@ import {
   transcribeWithGroq,
 } from './core.js';
 import { VadSegmenter } from './vad.js';
+
+function asBytes(u8) {
+  return typeof Buffer !== 'undefined' && typeof Buffer.from === 'function'
+    ? Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength)
+    : u8;
+}
 
 function normalizeForDedupe(text = '') {
   return String(text || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
@@ -245,6 +253,7 @@ class SpeechSession {
     this.maxEndTime = 0;
     this.sampleRate = this.defaultSampleRate;
     this.audioSecondsSent = 0;
+    this.liveSetupUsedFallback = false;
     this.liveRawTurnBuffer = '';
     this.liveCommittedOffset = 0;
     this.liveModelTurnBuffer = '';
@@ -584,6 +593,8 @@ class SpeechSession {
     }
     para.liveText = '';
     para.liveTranslation = '';
+    para.livePrevTranslation = '';
+    para.liveStablePrefix = '';
     if (para.clauses.length > 0) {
       this.emit({ type: 'segment', segment: this.buildParagraphSegment(para, !para.sealed) });
       this.emit(this.buildParagraphTranslationEvent(para));
@@ -608,6 +619,8 @@ class SpeechSession {
     }
     para.liveText = '';
     para.liveTranslation = '';
+    para.livePrevTranslation = '';
+    para.liveStablePrefix = '';
     para.sealed = true;
     this.activeParagraph = null;
 
@@ -696,6 +709,8 @@ class SpeechSession {
         clauses: [],
         liveText: '',
         liveTranslation: '',
+        livePrevTranslation: '',
+        liveStablePrefix: '',
         liveClauseId: null,
         sealTimer: null,
         sealed: false,
@@ -714,6 +729,8 @@ class SpeechSession {
     }
     para.liveText = '';
     para.liveTranslation = '';
+    para.livePrevTranslation = '';
+    para.liveStablePrefix = '';
     para.liveClauseId = null;
     para.end = Math.max(para.end, safeEnd);
     if (para.language === 'auto' && language && language !== 'auto') {
@@ -2129,7 +2146,7 @@ class SpeechSession {
     const src = data instanceof ArrayBuffer
       ? new Uint8Array(data)
       : new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength);
-    const chunk = new Uint8Array(src);
+    const chunk = asBytes(new Uint8Array(src));
 
     if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
       if (this.reconnecting || (!this.liveReady && !this.stopping && !this.closed)) {

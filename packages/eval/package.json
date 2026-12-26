@@ -1,0 +1,8 @@
+{
+  "name": "@polyglot-live/eval",
+  "version": "1.0.0",
+  "description": "Shared evaluation harness modules (scoring, cases, references, live-eval) for Polyglot Live.",
+  "private": true,
+  "type": "module",
+  "license": "BUSL-1.1"
+}

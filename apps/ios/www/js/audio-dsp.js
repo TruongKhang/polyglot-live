@@ -1,3 +1,5 @@
+// AUTO-GENERATED FROM packages/core/audio-dsp.mjs — DO NOT EDIT DIRECTLY.
+// Edit packages/core/audio-dsp.mjs and run: node scripts/sync-shared.mjs
 function normalizeNoiseMode(noiseMode) {
   if (noiseMode === 'raw-dialogue' || noiseMode === 'far-field') return noiseMode;
   return 'voice-focus';

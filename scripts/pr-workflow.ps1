@@ -83,19 +83,23 @@ function Get-BaseBaselineTempFile {
 }
 
 function Invoke-Verify {
-  Write-Host '==> Step 1/4: Syntax & JSON checks (Desktop + iOS + Root)' -ForegroundColor Cyan
+  Write-Host '==> Step 1/5: Syntax & JSON checks (Desktop + iOS + Packages + Root)' -ForegroundColor Cyan
   $c1 = Invoke-RepoNode @('apps/desktop/scripts/check.cjs')
   if ($c1 -ne 0) { exit $c1 }
   $c1b = Invoke-RepoNode @('apps/ios/scripts/check.mjs')
   if ($c1b -ne 0) { exit $c1b }
-  $c1c = Invoke-RepoNode @('--check', 'scripts/ci-hygiene.mjs')
+  $c1c = Invoke-RepoNode @('scripts/check-packages.mjs')
   if ($c1c -ne 0) { exit $c1c }
 
-  Write-Host '==> Step 2/4: Repo hygiene & secret scan (scripts/ci-hygiene.mjs)' -ForegroundColor Cyan
+  Write-Host '==> Step 2/5: Verify shared core sync (scripts/sync-shared.mjs --check)' -ForegroundColor Cyan
+  $c1d = Invoke-RepoNode @('scripts/sync-shared.mjs', '--check')
+  if ($c1d -ne 0) { exit $c1d }
+
+  Write-Host '==> Step 3/5: Repo hygiene & secret scan (scripts/ci-hygiene.mjs)' -ForegroundColor Cyan
   $c2 = Invoke-RepoNode @('scripts/ci-hygiene.mjs')
   if ($c2 -ne 0) { exit $c2 }
 
-  Write-Host '==> Step 3/4: Desktop strict zero-regression eval' -ForegroundColor Cyan
+  Write-Host '==> Step 4/5: Desktop strict zero-regression eval' -ForegroundColor Cyan
   $tmpDesktop = Get-BaseBaselineTempFile -GitRefs @('origin/main:apps/desktop/eval/baseline.json', 'origin/main:eval/baseline.json') -FallbackFile 'apps/desktop/eval/baseline.json' -Prefix 'polyglot-desktop-base'
   try {
     $c3 = Invoke-RepoNode @('apps/desktop/eval/run-eval.cjs', '--strict', '--baseline', $tmpDesktop, '--verify-pr-baseline', 'apps/desktop/eval/baseline.json')
@@ -104,7 +108,7 @@ function Invoke-Verify {
     if (Test-Path $tmpDesktop) { Remove-Item $tmpDesktop -Force -ErrorAction SilentlyContinue }
   }
 
-  Write-Host '==> Step 4/4: iOS strict zero-regression eval' -ForegroundColor Cyan
+  Write-Host '==> Step 5/5: iOS strict zero-regression eval' -ForegroundColor Cyan
   $tmpIos = Get-BaseBaselineTempFile -GitRefs @('origin/main:apps/ios/eval/baseline.json') -FallbackFile 'apps/ios/eval/baseline.json' -Prefix 'polyglot-ios-base'
   try {
     $c4 = Invoke-RepoNode @('apps/ios/eval/run-eval.mjs', '--strict', '--baseline', $tmpIos, '--verify-pr-baseline', 'apps/ios/eval/baseline.json')
