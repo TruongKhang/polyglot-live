@@ -1,10 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import {
   DRIVE_SCOPE,
   generatePkcePair,
   deriveIosRedirectUri,
+  deriveWebRedirectUri,
   buildGoogleAuthUrl,
+  buildGoogleWebTokenAuthUrl,
+  parseOAuthCallbackParams,
   exchangeAuthCode,
   refreshAccessToken,
   GoogleDriveClient,
@@ -12,6 +16,8 @@ import {
 } from '../www/js/drive-sync.js';
 import { HistoryStore } from '../www/js/history.js';
 import { AudioStore } from '../www/js/audio-store.js';
+import { EncryptedKeyStore } from '../www/js/security.js';
+import { createPolyglotBridge } from '../www/js/native-bridge.js';
 import { normalizeSettings } from '../www/js/core.js';
 
 test('PKCE, auth URL, iOS redirect URI derivation, and normalizeSettings Drive fields work properly', async () => {
@@ -266,4 +272,231 @@ test('DriveSyncManager reconciles push, pull (on-demand audio), conflict resolut
   await mgr.queueDelete('conv-ios-local', localAfter.cloud);
   assert.equal(remoteFiles.get(localAfter.cloud.conversationFileId).trashed, true);
   assert.equal(remoteFiles.get(localAfter.cloud.audioFileId).trashed, true);
+});
+
+test('Web OAuth helpers derive redirect URI, build token URL, and parse query/hash callbacks', () => {
+  assert.equal(
+    deriveWebRedirectUri('https://truongkhang.github.io/polyglot-live/?foo=bar#baz'),
+    'https://truongkhang.github.io/polyglot-live/',
+  );
+  assert.equal(
+    deriveWebRedirectUri({ origin: 'http://localhost:8080', pathname: '/app/' }),
+    'http://localhost:8080/app/',
+  );
+  assert.throws(
+    () => deriveWebRedirectUri('http://example.com/polyglot-live/'),
+    /requires HTTPS/,
+  );
+
+  const tokenUrl = new URL(buildGoogleWebTokenAuthUrl({
+    clientId: 'web-123.apps.googleusercontent.com',
+    redirectUri: 'https://truongkhang.github.io/polyglot-live/',
+    state: 'st-abc',
+    loginHint: 'me@example.com',
+  }));
+  assert.equal(tokenUrl.searchParams.get('response_type'), 'token');
+  assert.equal(tokenUrl.searchParams.get('scope'), DRIVE_SCOPE);
+  assert.equal(tokenUrl.searchParams.get('state'), 'st-abc');
+  assert.equal(tokenUrl.searchParams.get('login_hint'), 'me@example.com');
+  assert.equal(tokenUrl.searchParams.get('include_granted_scopes'), 'true');
+
+  assert.equal(parseOAuthCallbackParams({ search: '', hash: '' }), null);
+  assert.equal(parseOAuthCallbackParams({ search: '?tab=history', hash: '#top' }), null);
+
+  const codeCb = parseOAuthCallbackParams({ search: '?code=abc123&state=st-1' });
+  assert.equal(codeCb.code, 'abc123');
+  assert.equal(codeCb.state, 'st-1');
+  assert.equal(codeCb.accessToken, '');
+
+  const tokenCb = parseOAuthCallbackParams({ hash: '#access_token=tok99&expires_in=1800&state=st-2' });
+  assert.equal(tokenCb.accessToken, 'tok99');
+  assert.equal(tokenCb.expiresIn, 1800);
+  assert.equal(tokenCb.state, 'st-2');
+
+  const errCb = parseOAuthCallbackParams({ hash: '#error=access_denied&error_description=Cancelled&state=st-3' });
+  assert.equal(errCb.error, 'access_denied');
+  assert.equal(errCb.errorDescription, 'Cancelled');
+  assert.equal(errCb.state, 'st-3');
+});
+
+test('EncryptedKeyStore encrypts Google Drive client secret separately and survives forgetKeys()', async () => {
+  const map = new Map();
+  let cryptoKey = null;
+  const kv = {
+    async getItem(k) { return map.has(k) ? map.get(k) : null; },
+    async setItem(k, v) { map.set(k, String(v)); },
+    async removeItem(k) { map.delete(k); },
+    async getCryptoKey() { return cryptoKey; },
+    async setCryptoKey(k) { cryptoKey = k; },
+    async removeCryptoKey() { cryptoKey = null; },
+  };
+  const store = new EncryptedKeyStore({ storage: kv, crypto: webcrypto });
+  await store.saveKeys({ gemini: 'gem-1', deepgram: '', groq: '', soniox: '' }, { remember: true });
+  await store.saveDriveClientSecret('GOCSPX-super-secret-value');
+
+  const dump = JSON.stringify([...map.entries()]);
+  assert.equal(dump.includes('GOCSPX-super-secret-value'), false);
+  assert.equal(await store.loadDriveClientSecret(), 'GOCSPX-super-secret-value');
+
+  await store.forgetKeys();
+  assert.equal(await store.loadDriveClientSecret(), 'GOCSPX-super-secret-value');
+  assert.ok(cryptoKey);
+
+  await store.clearDriveClientSecret();
+  assert.equal(await store.loadDriveClientSecret(), '');
+});
+
+test('createPolyglotBridge supports PWA web Drive OAuth (token mode, code+secret mode, and CSRF mismatch)', async () => {
+  const makeKv = () => {
+    const m = new Map();
+    return {
+      getItem: k => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => { m.set(k, String(v)); },
+      removeItem: k => { m.delete(k); },
+    };
+  };
+  const makeKeyStore = () => {
+    let secret = '';
+    let auth = null;
+    let keys = { gemini: '', deepgram: '', groq: '', soniox: '' };
+    return {
+      isEncryptionAvailable: () => true,
+      loadKeys: async () => ({ ...keys }),
+      saveKeys: async k => { keys = { ...k }; },
+      forgetKeys: async () => { keys = { gemini: '', deepgram: '', groq: '', soniox: '' }; },
+      loadDriveAuth: async () => (auth ? structuredClone(auth) : null),
+      saveDriveAuth: async a => { auth = structuredClone(a); },
+      clearDriveAuth: async () => { auth = null; },
+      loadDriveClientSecret: async () => secret,
+      saveDriveClientSecret: async s => { secret = s; },
+      clearDriveClientSecret: async () => { secret = ''; },
+    };
+  };
+  const mockDriveFetch = async url => {
+    const u = String(url);
+    if (u.includes('oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'acc-code', refresh_token: 'ref-code', expires_in: 3600 }), { status: 200 });
+    }
+    if (u.includes('/about?')) {
+      return new Response(JSON.stringify({ user: { emailAddress: 'pwa@example.com', displayName: 'PWA User' } }), { status: 200 });
+    }
+    if (u.includes('/drive/v3/files?q=')) {
+      return new Response(JSON.stringify({ files: [] }), { status: 200 });
+    }
+    if (u.includes('/drive/v3/files')) {
+      return new Response(JSON.stringify({ id: 'fld-mock' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  // 1) Zero-secret token mode
+  const settingsStorage1 = makeKv();
+  const sessionStorage1 = makeKv();
+  const keyStore1 = makeKeyStore();
+  let redirectedUrl1 = '';
+  const bridge1 = createPolyglotBridge({
+    settingsStorage: settingsStorage1,
+    sessionStorageObj: sessionStorage1,
+    keyStore: keyStore1,
+    locationObj: { origin: 'https://truongkhang.github.io', pathname: '/polyglot-live/', search: '', hash: '' },
+    historyObj: { replaceState() {} },
+    redirectImpl: url => { redirectedUrl1 = url; },
+    fetchImpl: mockDriveFetch,
+  });
+  const start1 = await bridge1.driveSignIn({ clientId: 'web-1.apps.googleusercontent.com' });
+  assert.equal(start1.redirecting, true);
+  const auth1 = new URL(redirectedUrl1);
+  assert.equal(auth1.searchParams.get('response_type'), 'token');
+  const state1 = auth1.searchParams.get('state');
+
+  let cleanedUrl1 = '';
+  const bridge1Return = createPolyglotBridge({
+    settingsStorage: settingsStorage1,
+    sessionStorageObj: sessionStorage1,
+    keyStore: keyStore1,
+    locationObj: {
+      origin: 'https://truongkhang.github.io',
+      pathname: '/polyglot-live/',
+      search: '',
+      hash: `#access_token=tok-web-1&expires_in=3600&state=${encodeURIComponent(state1)}`,
+    },
+    historyObj: { replaceState: (_s, _t, u) => { cleanedUrl1 = u; } },
+    fetchImpl: mockDriveFetch,
+  });
+  const cfg1 = await bridge1Return.settings();
+  assert.equal(cfg1.driveOAuthResult?.ok, true);
+  assert.equal(cfg1.driveStatus.connected, true);
+  assert.equal(cfg1.driveStatus.email, 'pwa@example.com');
+  assert.equal(cleanedUrl1, 'https://truongkhang.github.io/polyglot-live/');
+  assert.equal(sessionStorage1.getItem('polyglot.drive-oauth-pending.v1'), null);
+
+  // 2) Code + PKCE + Client Secret mode
+  const settingsStorage2 = makeKv();
+  const sessionStorage2 = makeKv();
+  const keyStore2 = makeKeyStore();
+  let redirectedUrl2 = '';
+  const bridge2 = createPolyglotBridge({
+    settingsStorage: settingsStorage2,
+    sessionStorageObj: sessionStorage2,
+    keyStore: keyStore2,
+    locationObj: { origin: 'https://truongkhang.github.io', pathname: '/polyglot-live/', search: '', hash: '' },
+    historyObj: { replaceState() {} },
+    redirectImpl: url => { redirectedUrl2 = url; },
+    fetchImpl: mockDriveFetch,
+  });
+  const start2 = await bridge2.driveSignIn({
+    clientId: 'web-2.apps.googleusercontent.com',
+    clientSecret: 'GOCSPX-web-secret',
+  });
+  assert.equal(start2.redirecting, true);
+  const auth2 = new URL(redirectedUrl2);
+  assert.equal(auth2.searchParams.get('response_type'), 'code');
+  assert.ok(auth2.searchParams.get('code_challenge'));
+  const state2 = auth2.searchParams.get('state');
+
+  const bridge2Return = createPolyglotBridge({
+    settingsStorage: settingsStorage2,
+    sessionStorageObj: sessionStorage2,
+    keyStore: keyStore2,
+    locationObj: {
+      origin: 'https://truongkhang.github.io',
+      pathname: '/polyglot-live/',
+      search: `?code=code-xyz&state=${encodeURIComponent(state2)}`,
+      hash: '',
+    },
+    historyObj: { replaceState() {} },
+    fetchImpl: mockDriveFetch,
+  });
+  const cfg2 = await bridge2Return.settings();
+  assert.equal(cfg2.driveOAuthResult?.ok, true);
+  assert.equal(cfg2.hasDriveClientSecret, true);
+  assert.equal((await keyStore2.loadDriveAuth()).refreshToken, 'ref-code');
+
+  // 3) CSRF state mismatch rejected
+  const sessionStorage3 = makeKv();
+  sessionStorage3.setItem('polyglot.drive-oauth-pending.v1', JSON.stringify({
+    mode: 'token',
+    state: 'expected-state',
+    verifier: '',
+    clientId: 'web-3.apps.googleusercontent.com',
+    redirectUri: 'https://truongkhang.github.io/polyglot-live/',
+    createdAt: Date.now(),
+  }));
+  const bridge3 = createPolyglotBridge({
+    settingsStorage: makeKv(),
+    sessionStorageObj: sessionStorage3,
+    keyStore: makeKeyStore(),
+    locationObj: {
+      origin: 'https://truongkhang.github.io',
+      pathname: '/polyglot-live/',
+      search: '',
+      hash: '#access_token=bad&state=wrong-state',
+    },
+    historyObj: { replaceState() {} },
+    fetchImpl: mockDriveFetch,
+  });
+  const cfg3 = await bridge3.settings();
+  assert.equal(cfg3.driveOAuthResult?.ok, false);
+  assert.match(cfg3.driveOAuthResult?.error || '', /Invalid OAuth callback state/);
+  assert.equal(cfg3.driveStatus.connected, false);
 });

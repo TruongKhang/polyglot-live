@@ -26,12 +26,17 @@ import { EncryptedKeyStore } from './security.js';
 import {
   generatePkcePair,
   deriveIosRedirectUri,
+  deriveWebRedirectUri,
   buildGoogleAuthUrl,
+  buildGoogleWebTokenAuthUrl,
+  parseOAuthCallbackParams,
   exchangeAuthCode,
   DriveSyncManager,
 } from './drive-sync.js';
 
 const DRIVE_SYNC_STORAGE_KEY = 'polyglot.drive-sync.v1';
+const DRIVE_OAUTH_PENDING_KEY = 'polyglot.drive-oauth-pending.v1';
+const DRIVE_OAUTH_TTL_MS = 15 * 60 * 1000;
 const MAX_IMPORT_AUDIO_BYTES = 150 * 1024 * 1024;
 const MAX_INLINE_CHUNK_BYTES = 18 * 1024 * 1024;
 
@@ -323,6 +328,14 @@ export function createPolyglotBridge(options = {}) {
   const navigatorObj = options.navigatorObj || globalThis.navigator;
   const windowObj = options.windowObj || (typeof window !== 'undefined' ? window : globalThis);
   const documentObj = options.documentObj || (typeof document !== 'undefined' ? document : null);
+  const locationObj = options.locationObj || windowObj?.location || null;
+  const historyObj = options.historyObj || windowObj?.history || null;
+  const sessionStorageObj = options.sessionStorageObj || (() => {
+    try { return windowObj?.sessionStorage || null; } catch { return null; }
+  })();
+  const redirectImpl = typeof options.redirectImpl === 'function'
+    ? options.redirectImpl
+    : (url => locationObj?.assign?.(url));
   const settingsStorage = options.settingsStorage || defaultSettingsStorage();
   const oauthHandler = typeof options.oauthHandler === 'function' ? options.oauthHandler : null;
 
@@ -335,6 +348,8 @@ export function createPolyglotBridge(options = {}) {
 
   let settings = normalizeSettings();
   let keys = { gemini: '', deepgram: '', groq: '', soniox: '' };
+  let driveClientSecret = '';
+  let driveOAuthResult = null;
   let storageWarning = '';
   let speech = null;
   let sessionRecorder = null;
@@ -421,7 +436,7 @@ export function createPolyglotBridge(options = {}) {
     saveSyncState: saveDriveSyncState,
     getClientConfig: () => ({
       clientId: settings.googleDriveClientId,
-      clientSecret: '',
+      clientSecret: driveClientSecret,
       syncEnabled: settings.googleDriveSyncEnabled !== false,
     }),
     emit,
@@ -434,6 +449,9 @@ export function createPolyglotBridge(options = {}) {
     hasDeepgram: Boolean(keys.deepgram),
     hasGroq: Boolean(keys.groq),
     hasSoniox: Boolean(keys.soniox),
+    isNativePlatform: Boolean(nativePlugin && typeof nativePlugin.startOAuthSession === 'function'),
+    hasDriveClientSecret: Boolean(driveClientSecret),
+    driveOAuthResult,
     driveStatus: driveSync.getStatus(),
     encryptionAvailable: keyStore.isEncryptionAvailable(),
     storageWarning,
@@ -509,6 +527,88 @@ export function createPolyglotBridge(options = {}) {
           settings.remember = false;
         }
 
+        try {
+          driveClientSecret = await keyStore.loadDriveClientSecret?.() || '';
+        } catch {
+          driveClientSecret = '';
+        }
+
+        try {
+          await driveSync.ensureHydrated();
+        } catch { /* non-fatal */ }
+
+        const completePendingWebOAuth = async () => {
+          if (nativePlugin && typeof nativePlugin.startOAuthSession === 'function') return;
+          if (!locationObj) return;
+          const callback = parseOAuthCallbackParams({
+            search: locationObj.search || '',
+            hash: locationObj.hash || '',
+          });
+          if (!callback) return;
+
+          try {
+            const cleanUrl = `${locationObj.origin || ''}${locationObj.pathname || '/'}`;
+            historyObj?.replaceState?.(null, '', cleanUrl);
+          } catch { /* ignore history API restrictions */ }
+
+          let pending = null;
+          try {
+            const rawPending = sessionStorageObj?.getItem?.(DRIVE_OAUTH_PENDING_KEY);
+            sessionStorageObj?.removeItem?.(DRIVE_OAUTH_PENDING_KEY);
+            pending = rawPending ? JSON.parse(rawPending) : null;
+          } catch {
+            pending = null;
+          }
+
+          if (!pending || typeof pending !== 'object') {
+            driveOAuthResult = { ok: false, error: 'Google sign-in session expired. Please try again.' };
+            return;
+          }
+          if (!pending.createdAt || Date.now() - Number(pending.createdAt) > DRIVE_OAUTH_TTL_MS) {
+            driveOAuthResult = { ok: false, error: 'Google sign-in session expired. Please try again.' };
+            return;
+          }
+          if (!callback.state || callback.state !== pending.state) {
+            driveOAuthResult = { ok: false, error: 'Invalid OAuth callback state. Please try signing in again.' };
+            return;
+          }
+          if (callback.error) {
+            driveOAuthResult = { ok: false, error: `Google sign-in was cancelled (${callback.error}).` };
+            return;
+          }
+
+          try {
+            if (pending.mode === 'code' && callback.code) {
+              const tokens = await exchangeAuthCode({
+                code: callback.code,
+                clientId: pending.clientId || settings.googleDriveClientId,
+                clientSecret: driveClientSecret,
+                codeVerifier: pending.verifier,
+                redirectUri: pending.redirectUri,
+                fetchImpl,
+              });
+              await driveSync.connectWithTokens(tokens);
+              driveSync.syncNow().catch(() => {});
+              driveOAuthResult = { ok: true };
+            } else if (pending.mode === 'token' && callback.accessToken) {
+              const expiresAt = Date.now() + Math.max(60, Number(callback.expiresIn) || 3600) * 1000;
+              await driveSync.connectWithTokens({
+                accessToken: callback.accessToken,
+                refreshToken: '',
+                expiresAt,
+              });
+              driveSync.syncNow().catch(() => {});
+              driveOAuthResult = { ok: true };
+            } else {
+              driveOAuthResult = { ok: false, error: 'Google sign-in did not return an authorization credential.' };
+            }
+          } catch (error) {
+            driveOAuthResult = { ok: false, error: error?.message || 'Google Drive sign-in failed.' };
+          }
+        };
+
+        await completePendingWebOAuth();
+
         if (nativePlugin && typeof nativePlugin.addListener === 'function') {
           try {
             const h1 = await nativePlugin.addListener('audioInterruption', payload => {
@@ -562,15 +662,24 @@ export function createPolyglotBridge(options = {}) {
 
       const oldKeys = { ...keys };
       const oldSettings = { ...settings };
+      const oldDriveClientSecret = driveClientSecret;
+      const incomingDriveSecret = (typeof input.googleDriveClientSecret === 'string' && input.googleDriveClientSecret.trim())
+        ? input.googleDriveClientSecret.trim()
+        : '';
       keys = nextKeys;
       settings = normalizeSettings(input);
 
       try {
         await keyStore.saveKeys(keys, { remember: settings.remember });
+        if (incomingDriveSecret) {
+          await keyStore.saveDriveClientSecret?.(incomingDriveSecret);
+          driveClientSecret = incomingDriveSecret;
+        }
         persistNonSecretSettings();
       } catch (error) {
         keys = oldKeys;
         settings = oldSettings;
+        driveClientSecret = oldDriveClientSecret;
         throw error;
       }
 
@@ -1485,6 +1594,12 @@ export function createPolyglotBridge(options = {}) {
       settings.googleDriveClientId = clientId;
       persistNonSecretSettings();
 
+      if (typeof input?.clientSecret === 'string' && input.clientSecret.trim()) {
+        const cleanSecret = input.clientSecret.trim();
+        await keyStore.saveDriveClientSecret?.(cleanSecret);
+        driveClientSecret = cleanSecret;
+      }
+
       let tokens;
       if (oauthHandler) {
         tokens = await oauthHandler({ clientId, fetchImpl });
@@ -1512,7 +1627,31 @@ export function createPolyglotBridge(options = {}) {
           fetchImpl,
         });
       } else {
-        throw new Error('Google Drive sign-in requires the Polyglot Live iOS app.');
+        const redirectUri = deriveWebRedirectUri(locationObj);
+        const pkce = await generatePkcePair();
+        const mode = driveClientSecret ? 'code' : 'token';
+        sessionStorageObj?.setItem?.(DRIVE_OAUTH_PENDING_KEY, JSON.stringify({
+          mode,
+          state: pkce.state,
+          verifier: mode === 'code' ? pkce.verifier : '',
+          clientId,
+          redirectUri,
+          createdAt: Date.now(),
+        }));
+        const authUrl = mode === 'code'
+          ? buildGoogleAuthUrl({
+            clientId,
+            redirectUri,
+            codeChallenge: pkce.challenge,
+            state: pkce.state,
+          })
+          : buildGoogleWebTokenAuthUrl({
+            clientId,
+            redirectUri,
+            state: pkce.state,
+          });
+        await redirectImpl(authUrl);
+        return { ...driveSync.getStatus(), redirecting: true };
       }
 
       const status = await driveSync.connectWithTokens(tokens);

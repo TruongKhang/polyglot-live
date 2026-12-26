@@ -12,7 +12,7 @@
   <title>Polyglot Live</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="mark.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon-180.png">
   <link rel="stylesheet" href="css/styles.css">
   <script type="module" src="js/native-bridge.js"></script>
   <script type="module" src="js/renderer.js"></script>
@@ -374,12 +374,17 @@
           <button id="open-google-cloud" class="key-link-button" data-key-provider="googleCloud" type="button">Google Cloud Console ↗</button>
         </div>
         <input id="drive-client-id" type="text" autocomplete="off" spellcheck="false" placeholder="123456-abc.apps.googleusercontent.com">
+        <div id="drive-client-secret-wrap">
+          <label class="settings-label" for="drive-client-secret">Web Client Secret <span>Optional (PWA) · enables auto-refresh</span></label>
+          <input id="drive-client-secret" type="password" autocomplete="off" spellcheck="false" placeholder="Optional (PWA): GOCSPX-… for auto-refresh">
+        </div>
         <details class="drive-setup-guide">
           <summary>How to set up your free Google Drive sync (~5 min)</summary>
           <ol>
             <li>Create a project in Google Cloud Console and enable the <strong>Google Drive API</strong>.</li>
             <li>In <strong>OAuth consent screen</strong>, choose External, add the <code>drive.file</code> scope, and publish to <strong>In production</strong>.</li>
-            <li>Create an <strong>iOS</strong> OAuth client ID using bundle ID <code>com.polyglotlive.ios</code> (no secret needed).</li>
+            <li><strong>Native iOS app:</strong> create an <strong>iOS</strong> OAuth client ID with bundle ID <code>com.polyglotlive.ios</code> (no secret needed).</li>
+            <li><strong>Safari PWA:</strong> create a <strong>Web application</strong> OAuth client ID with Authorized redirect URI <code id="drive-redirect-uri">https://truongkhang.github.io/polyglot-live/</code>. Leave Web Client Secret blank for 1-hour sign-in, or paste it for persistent auto-refresh.</li>
           </ol>
         </details>
         <label class="checkbox-label"><input id="drive-auto-sync" type="checkbox"><span>Automatically sync conversations &amp; audio to Google Drive</span></label>

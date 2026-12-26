@@ -1,9 +1,12 @@
-const CACHE_NAME = 'polyglot-live-ios-v8';
+const CACHE_NAME = 'polyglot-live-ios-v9';
 const APP_SHELL = [
   './',
   './index.html',
   './css/styles.css',
   './mark.svg',
+  './icons/apple-touch-icon-180.png',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
   './manifest.webmanifest',
   './js/core.js',
   './js/vad.js',
@@ -50,6 +53,6 @@ self.addEventListener('fetch', event => {
         }
         return response;
       })
-      .catch(() => caches.match(request)),
+      .catch(() => caches.match(request).then(cached => cached || (request.mode === 'navigate' ? caches.match('./index.html') : undefined))),
   );
 });
