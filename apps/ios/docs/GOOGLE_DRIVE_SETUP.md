@@ -51,6 +51,17 @@ Go to **APIs & Services → Credentials → Create Credentials → OAuth client 
    - Paste **Client ID** and **Client Secret**.
    - Click **Sign in with Google** and approve access.
 
+### C. For iPhone Safari PWA (GitHub Pages / HTTPS)
+1. Application type: **Web application**
+2. Name: `Polyglot Live PWA`
+3. Under **Authorized redirect URIs**, add your exact HTTPS app URL (no query string or hash):
+   - `https://truongkhang.github.io/polyglot-live/`
+4. Copy the **Client ID** (`...apps.googleusercontent.com`).
+5. In Polyglot Live PWA → **Connection settings → Google Drive Sync**:
+   - Paste the Web **Client ID**.
+   - *(Optional)* Leave **Web Client Secret** blank for zero-secret 1-hour sign-in, **or** paste the Web **Client Secret** (`GOCSPX-...`) for persistent automatic token refresh (stored encrypted with non-extractable WebCrypto AES-GCM-256).
+   - Tap **Sign in with Google** and approve access — you will be redirected back to Polyglot Live and connected automatically.
+
 ## Security Notes
 - On **iOS**, your Google Drive tokens are stored encrypted in the iOS Keychain (or non-extractable WebCrypto AES-GCM in web mode).
 - On **Windows**, your OAuth Client Secret and refresh token are encrypted with Windows DPAPI (`safeStorage`).

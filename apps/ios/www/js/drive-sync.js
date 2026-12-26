@@ -50,6 +50,62 @@ function deriveIosRedirectUri(clientId = '') {
   return { scheme, redirectUri: `${scheme}:/oauth2redirect` };
 }
 
+function deriveWebRedirectUri(locationLike) {
+  let url;
+  if (typeof locationLike === 'string') {
+    url = new URL(locationLike);
+  } else if (locationLike && typeof locationLike.href === 'string') {
+    url = new URL(locationLike.href);
+  } else if (locationLike && typeof locationLike.origin === 'string') {
+    const pathname = typeof locationLike.pathname === 'string' ? locationLike.pathname : '/';
+    url = new URL(`${locationLike.origin}${pathname}`);
+  } else {
+    throw new Error('Web OAuth requires an HTTPS page URL.');
+  }
+  const isHttps = url.protocol === 'https:';
+  const isLoopbackHttp = url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error('Google Drive sign-in in the browser requires HTTPS (or http://localhost).');
+  }
+  return `${url.origin}${url.pathname}`;
+}
+
+function buildGoogleWebTokenAuthUrl({ clientId, redirectUri, state, loginHint = '' }) {
+  if (!clientId || !redirectUri || !state) {
+    throw new Error('Missing required OAuth parameters.');
+  }
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'token',
+    scope: DRIVE_SCOPE,
+    include_granted_scopes: 'true',
+    prompt: 'consent',
+    state,
+  });
+  if (loginHint) params.set('login_hint', loginHint);
+  return `${OAUTH_AUTH_URL}?${params.toString()}`;
+}
+
+function parseOAuthCallbackParams({ search = '', hash = '' } = {}) {
+  const queryParams = new URLSearchParams(String(search || '').replace(/^\?/, ''));
+  const hashParams = new URLSearchParams(String(hash || '').replace(/^#/, ''));
+  const get = key => hashParams.get(key) || queryParams.get(key) || '';
+  const code = get('code');
+  const accessToken = get('access_token');
+  const error = get('error');
+  if (!code && !accessToken && !error) return null;
+  const expiresRaw = Number(get('expires_in'));
+  return {
+    code,
+    accessToken,
+    expiresIn: Number.isFinite(expiresRaw) && expiresRaw > 0 ? expiresRaw : 3600,
+    state: get('state'),
+    error,
+    errorDescription: get('error_description'),
+  };
+}
+
 function buildGoogleAuthUrl({ clientId, redirectUri, codeChallenge, state, loginHint = '' }) {
   if (!clientId || !redirectUri || !codeChallenge || !state) {
     throw new Error('Missing required OAuth parameters.');
@@ -903,7 +959,10 @@ export {
   RESUMABLE_CHUNK_BYTES,
   generatePkcePair,
   deriveIosRedirectUri,
+  deriveWebRedirectUri,
   buildGoogleAuthUrl,
+  buildGoogleWebTokenAuthUrl,
+  parseOAuthCallbackParams,
   exchangeAuthCode,
   refreshAccessToken,
   GoogleDriveClient,

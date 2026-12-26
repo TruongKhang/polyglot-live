@@ -171,3 +171,37 @@ test('ios/App Xcode project, SPM package, Info.plist, Swift plugin, Storyboards,
   assert.equal(iconBuf.readUInt32BE(16), 1024);
   assert.equal(iconBuf.readUInt32BE(20), 1024);
 });
+
+test('GitHub Pages PWA workflow and PNG icons are configured properly', () => {
+  const repoRoot = fs.existsSync(path.join(root, '.github')) ? root : path.resolve(root, '..', '..');
+  const workflow = readText(path.relative(root, path.join(repoRoot, '.github/workflows/deploy-pwa-pages.yml')));
+  assert.match(workflow, /pages:\s*write/);
+  assert.match(workflow, /id-token:\s*write/);
+  assert.match(workflow, /node scripts\/sync-shared\.mjs --check/);
+  assert.match(workflow, /path:\s*apps\/ios\/www/);
+  assert.match(workflow, /actions\/deploy-pages@v4/);
+
+  const pwaIcons = [
+    ['www/icons/apple-touch-icon-180.png', 180],
+    ['www/icons/icon-192.png', 192],
+    ['www/icons/icon-512.png', 512],
+  ];
+  for (const [rel, size] of pwaIcons) {
+    assert.ok(exists(rel), `missing PWA icon: ${rel}`);
+    const buf = fs.readFileSync(path.join(root, rel));
+    assert.deepEqual([...buf.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+    assert.equal(buf.toString('ascii', 12, 16), 'IHDR');
+    assert.equal(buf.readUInt32BE(16), size);
+    assert.equal(buf.readUInt32BE(20), size);
+  }
+
+  const indexHtml = readText('www/index.html');
+  assert.match(indexHtml, /icons\/apple-touch-icon-180\.png/);
+  const manifest = JSON.parse(readText('www/manifest.webmanifest'));
+  assert.ok(manifest.icons.some(i => i.src === 'icons/icon-192.png' && i.sizes === '192x192'));
+  assert.ok(manifest.icons.some(i => i.src === 'icons/icon-512.png' && i.sizes === '512x512'));
+  const sw = readText('www/sw.js');
+  assert.match(sw, /icons\/apple-touch-icon-180\.png/);
+  assert.match(sw, /icons\/icon-192\.png/);
+  assert.match(sw, /icons\/icon-512\.png/);
+});

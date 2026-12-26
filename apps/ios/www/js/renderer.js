@@ -1734,6 +1734,7 @@ function clearSecretInputs() {
   $('groq-key').value = '';
   $('deepgram-key').value = '';
   if ($('soniox-key')) $('soniox-key').value = '';
+  if ($('drive-client-secret')) $('drive-client-secret').value = '';
 }
 
 function openSettings() {
@@ -1752,6 +1753,18 @@ function openSettings() {
   if ($('custom-vocabulary')) $('custom-vocabulary').value = config.customVocabulary || '';
   $('refine-context').checked = config.refineContext !== false;
   if ($('drive-client-id')) $('drive-client-id').value = config.googleDriveClientId || '';
+  if ($('drive-client-secret-wrap')) $('drive-client-secret-wrap').hidden = Boolean(config.isNativePlatform);
+  if ($('drive-client-secret')) {
+    $('drive-client-secret').placeholder = config.hasDriveClientSecret
+      ? 'Secret saved · leave blank to keep'
+      : 'Optional (PWA): GOCSPX-… for auto-refresh';
+  }
+  if ($('drive-redirect-uri')) {
+    const isHttp = window.location.protocol === 'https:' || window.location.protocol === 'http:';
+    $('drive-redirect-uri').textContent = isHttp
+      ? `${window.location.origin}${window.location.pathname}`
+      : 'https://<your-pages-url>/';
+  }
   if ($('drive-auto-sync')) $('drive-auto-sync').checked = config.googleDriveSyncEnabled !== false;
   if (config.driveStatus) driveStatus = { ...driveStatus, ...config.driveStatus };
   updateDriveUI();
@@ -1785,6 +1798,7 @@ async function saveSettings() {
     customVocabulary: $('custom-vocabulary')?.value || '',
     refineContext: $('refine-context').checked,
     googleDriveClientId: $('drive-client-id')?.value.trim() || '',
+    googleDriveClientSecret: $('drive-client-secret')?.value || '',
     googleDriveSyncEnabled: $('drive-auto-sync') ? $('drive-auto-sync').checked : true,
     remember: $('remember-keys').checked,
     gemini: $('gemini-key').value,
@@ -1797,6 +1811,11 @@ async function saveSettings() {
   $('groq-key').placeholder = config.hasGroq ? 'Key saved · leave blank to keep' : 'gsk_…';
   $('deepgram-key').placeholder = config.hasDeepgram ? 'Key saved · leave blank to keep' : 'Your Deepgram API key';
   if ($('soniox-key')) $('soniox-key').placeholder = config.hasSoniox ? 'Key saved · leave blank to keep' : 'Your Soniox API key';
+  if ($('drive-client-secret')) {
+    $('drive-client-secret').placeholder = config.hasDriveClientSecret
+      ? 'Secret saved · leave blank to keep'
+      : 'Optional (PWA): GOCSPX-… for auto-refresh';
+  }
   refreshConfig();
 }
 
@@ -1945,6 +1964,7 @@ $('history-sync-button')?.addEventListener('click', async () => {
 });
 $('drive-signin-button')?.addEventListener('click', async () => {
   const clientId = $('drive-client-id')?.value.trim() || '';
+  const clientSecret = $('drive-client-secret')?.value.trim() || '';
   if (!clientId) {
     settingsError(new Error('Enter your Google OAuth Client ID first.'));
     return;
@@ -1952,7 +1972,11 @@ $('drive-signin-button')?.addEventListener('click', async () => {
   $('drive-signin-button').disabled = true;
   try {
     await saveSettings();
-    driveStatus = await api.driveSignIn({ clientId });
+    driveStatus = await api.driveSignIn({ clientId, clientSecret });
+    if (driveStatus?.redirecting) {
+      toast('Redirecting to Google Sign-In…');
+      return;
+    }
     config = await api.settings();
     updateDriveUI();
     await refreshHistoryList();
@@ -2258,10 +2282,11 @@ window.addEventListener('pagehide', () => { void capture.cleanup(); });
 window.addEventListener('beforeunload', () => { void capture.cleanup(); });
 navigator.mediaDevices?.addEventListener?.('devicechange', () => { if (!recording && !starting) void loadDevices(); });
 
-if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !window.Capacitor?.isNativePlatform?.()) {
-  if (window.location.protocol === 'https:' || window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') {
+if (typeof navigator !== 'undefined' && !window.Capacitor?.isNativePlatform?.()) {
+  if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
+  navigator.storage?.persist?.().catch(() => {});
 }
 
 (async () => {
@@ -2286,6 +2311,11 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !window.
     setRecordUI('idle');
     showView('live');
     await Promise.all([loadDevices(), refreshHistoryList()]);
+    if (config.driveOAuthResult?.ok) {
+      toast('Connected to Google Drive.');
+    } else if (config.driveOAuthResult?.error) {
+      toast(config.driveOAuthResult.error, true);
+    }
     if (config.storageWarning) toast(config.storageWarning, true);
   } catch (error) {
     toast('The app could not load settings: ' + error.message, true);
