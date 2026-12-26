@@ -2,6 +2,7 @@
 
 process.noAsar = true;
 
+const fs = require('node:fs');
 const path = require('node:path');
 const builder = require('electron-builder');
 
@@ -33,9 +34,31 @@ WineVmManager.prototype.exec = async function patchedWineExec(file, args, option
   return origWineExec.call(this, file, args, options, isLogOutIfDebug);
 };
 
+// Resolve hoisted monorepo dependencies (ws, electron dist) directly so packaging
+// works inside the pnpm workspace without spawning npm/pnpm inside apps/desktop.
+const desktopDir = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(desktopDir, '../..');
+const resolvePaths = [desktopDir, repoRoot];
+const pkg = require(path.join(desktopDir, 'package.json'));
+const wsDir = fs.realpathSync(path.dirname(require.resolve('ws/package.json', { paths: resolvePaths })));
+const electronPkgDir = fs.realpathSync(path.dirname(require.resolve('electron/package.json', { paths: resolvePaths })));
+const electronDistDir = path.join(electronPkgDir, 'dist');
+const baseBuild = pkg.build || {};
+const baseFiles = Array.isArray(baseBuild.files) ? baseBuild.files : ['src/**/*', 'package.json'];
+
 builder
   .build({
+    projectDir: desktopDir,
     targets: builder.Platform.WINDOWS.createTarget(['nsis'], builder.Arch.x64),
+    config: {
+      ...baseBuild,
+      beforeBuild: async () => false,
+      ...(fs.existsSync(electronDistDir) ? { electronDist: electronDistDir } : {}),
+      files: [
+        ...baseFiles,
+        { from: wsDir, to: 'node_modules/ws', filter: ['**/*'] },
+      ],
+    },
   })
   .then((artifacts) => {
     console.log('Built Windows installer artifacts:');
