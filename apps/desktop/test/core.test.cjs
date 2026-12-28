@@ -32,6 +32,8 @@ const {
   normalizeSummaryLevel,
   summarizeConversation,
   splitWavIntoChunks,
+  measureWavSpeechActiveRatio,
+  dedupeOverlappingOfflineSegments,
   parseOfflineTranscriptResponse,
   transcribeAudioOffline,
   exportTranscript,
@@ -2703,4 +2705,107 @@ test('summarizeConversation immediately falls back on TimeoutError and formats e
     }),
     /took too long/i,
   );
+});
+
+test('splitWavIntoChunks supports overlapSec while keeping default non-overlapping chunks', () => {
+  const sr = 16000;
+  const totalSec = 140;
+  const pcm = Buffer.alloc(sr * totalSec * 2);
+  for (let i = 0; i < sr * totalSec; i++) {
+    const t = i / sr;
+    const amp = (t >= 58 && t <= 62) ? 10 : 6000;
+    pcm.writeInt16LE(Math.round(amp * Math.sin(2 * Math.PI * 300 * t)), i * 2);
+  }
+  const wav = encodeWav(pcm, sr, 1);
+
+  const noOverlap = splitWavIntoChunks(wav, { targetChunkSec: 60 });
+  assert.ok(noOverlap.length >= 2);
+  assert.equal(noOverlap[1].overlapLeadSec, undefined);
+
+  const overlapped = splitWavIntoChunks(wav, { targetChunkSec: 60, overlapSec: 4, searchWindowSec: 8, minChunkSec: 12 });
+  assert.ok(overlapped.length >= 2);
+  assert.ok(overlapped[1].overlapLeadSec >= 3.5 && overlapped[1].overlapLeadSec <= 4.1);
+  assert.ok(Math.abs(overlapped[1].seamSec - (overlapped[1].startSec + overlapped[1].overlapLeadSec)) < 0.05);
+  const lastEnd = overlapped.at(-1).startSec + overlapped.at(-1).durationSec;
+  assert.ok(Math.abs(lastEnd - totalSec) < 0.05);
+});
+
+test('transcribeAudioOffline allows genuine English code-switching in ko mode, dedupes seam overlaps, and retries sparse speech-active chunks', async () => {
+  const sr = 16000;
+  const pcm40 = Buffer.alloc(sr * 40 * 2);
+  for (let i = 0; i < sr * 40; i++) {
+    const t = i / sr;
+    // Alternating speech bursts and pauses so activeRatio >= 0.25 and maxRms >= 0.015
+    const amp = Math.floor(t) % 2 === 0 ? 5000 : 100;
+    pcm40.writeInt16LE(Math.round(amp * Math.sin(2 * Math.PI * 440 * t)), i * 2);
+  }
+  const wav40 = encodeWav(pcm40, sr, 1);
+  const activity = measureWavSpeechActiveRatio(wav40);
+  assert.ok(activity.activeRatio >= 0.25 && activity.maxRms >= 0.015);
+
+  const seamDeduped = dedupeOverlappingOfflineSegments(
+    [{ id: 's1', start: 51, end: 55.2, speaker: 0, language: 'ko', text: 'S3 카탈로그 전환 관련해서 모니터링하고' }],
+    [
+      { id: 's2', start: 51.2, end: 57, speaker: 0, language: 'ko', text: 'S3 카탈로그 전환 관련해서 모니터링하고 있습니다.' },
+      { id: 's3', start: 58, end: 62, speaker: 1, language: 'en', text: 'Yes, that looks good.' },
+    ],
+    55,
+    4,
+  );
+  assert.equal(seamDeduped.length, 1);
+  assert.equal(seamDeduped[0].text, 'Yes, that looks good.');
+
+  const calls = [];
+  const res = await transcribeAudioOffline({
+    chunks: [{ bytes: wav40, startSec: 0, durationSec: 40, mimeType: 'audio/wav' }],
+    source: 'ko',
+    target: 'ko',
+    model: 'gemini-3.8-flash',
+    fallbackModels: ['gemini-3.8-flash'],
+    key: 'gem-key',
+    fetchImpl: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      calls.push(body.systemInstruction.parts[0].text);
+      if (calls.length === 1) {
+        // First full-chunk pass returns suspiciously sparse output (< 28 chars for 40s).
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ segments: [{ start: '00:02', end: '00:04', speaker: 0, language: 'ko', text: '네' }] }) }] } }],
+        }));
+      }
+      if (calls.length === 2) {
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ segments: [{ start: '00:02', end: '00:18', speaker: 0, language: 'ko', text: '오늘 공유할 S3 전환 관련 내용입니다.' }] }) }] } }],
+        }));
+      }
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ segments: [{ start: '00:04', end: '00:16', speaker: 1, language: 'ko', text: 'We keep withdraw flag in database.' }] }) }] } }],
+      }));
+    },
+  });
+
+  assert.equal(calls.length, 3, 'expected sparse 40s speech-active chunk to retry as 2 overlapping sub-chunks');
+  assert.match(calls[0], /genuinely switch into English/i);
+  assert.equal(res.segments.length, 2);
+  assert.equal(res.segments[0].text, '오늘 공유할 S3 전환 관련 내용입니다.');
+  assert.equal(res.segments[1].text, 'We keep withdraw flag in database.');
+});
+
+test('commitClause emits segment-remove when buffering a short fragment that had an interim row', () => {
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', liveInterval: 0 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { paragraphMerge: true, orphanFlushMs: 5000, paragraphGapMs: 5000 },
+  );
+  speech.queue.dispose();
+  speech.queue = { submit() {}, cancel() {}, dispose() {} };
+  try {
+    const id = speech.pendingId;
+    speech.pending = { id, text: '무자비', start: 93, end: 93.5, final: false };
+    assert.equal(speech.commitClause('무자비', 93, 93.5, { clauseId: id }), null);
+    assert.ok(events.some(e => e.type === 'segment-remove' && e.id === id), 'expected segment-remove for buffered interim orphan');
+  } finally {
+    speech.dispose();
+  }
 });

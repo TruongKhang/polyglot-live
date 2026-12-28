@@ -1003,9 +1003,9 @@ export function createPolyglotBridge(options = {}) {
       return true;
     },
 
-    audio(buffer) {
+    audio(buffer, rawBuffer) {
       if (speech && !speech.closed && !speech.paused) {
-        sessionRecorder?.append(buffer);
+        sessionRecorder?.append(rawBuffer || buffer);
       }
       speech?.audio(buffer);
     },

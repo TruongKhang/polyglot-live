@@ -12,7 +12,7 @@ contextBridge.exposeInMainWorld('polyglot', {
   forgetKeys: () => invoke('settings:forget'),
   testConnection: () => invoke('settings:test'),
   start: data => invoke('speech:start', data),
-  audio: buffer => ipcRenderer.send('speech:audio', buffer),
+  audio: (buffer, rawBuffer) => ipcRenderer.send('speech:audio', buffer, rawBuffer),
   pause: () => invoke('speech:pause'),
   resume: () => invoke('speech:resume'),
   stop: () => invoke('speech:stop'),

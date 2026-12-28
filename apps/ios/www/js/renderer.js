@@ -101,7 +101,7 @@ const STT_META = {
 };
 
 const capture = new AudioCapture({
-  onAudio: buffer => api.audio(buffer),
+  onAudio: (buffer, rawBuffer) => api.audio(buffer, rawBuffer),
   onLevel: rawLevel => {
     if ((!recording && !stopping) || paused) return;
     const level = Math.min(1, rawLevel * 7);
@@ -857,8 +857,22 @@ function refineTranslation(event) {
   row.element.classList.add('refine-flash');
 }
 
+function removeSegment(id) {
+  const row = rows.get(id);
+  if (!row) return;
+  pendingTranslationIds.delete(id);
+  row.element.remove();
+  rows.delete(id);
+  if (rows.size === 0) {
+    $('empty-state').hidden = false;
+    $('empty-state').style.display = '';
+  }
+  updateStats();
+}
+
 api.onEvent(event => {
   if (event.type === 'segment') upsertSegment(event.segment);
+  else if (event.type === 'segment-remove') removeSegment(event.id);
   else if (event.type === 'translation') updateTranslation(event);
   else if (event.type === 'translation-refine') refineTranslation(event);
   else if (event.type === 'translation-error') {

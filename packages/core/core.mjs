@@ -1903,6 +1903,7 @@ function splitWavIntoChunks(wavBytes, options = {}) {
   const targetChunkSec = Number.isFinite(options.targetChunkSec) && options.targetChunkSec > 0 ? options.targetChunkSec : 75;
   const searchWindowSec = Number.isFinite(options.searchWindowSec) && options.searchWindowSec >= 0 ? options.searchWindowSec : 10;
   const minChunkSec = Number.isFinite(options.minChunkSec) && options.minChunkSec > 0 ? options.minChunkSec : 12;
+  const overlapSec = Number.isFinite(options.overlapSec) && options.overlapSec > 0 ? options.overlapSec : 0;
   const raw = toUint8Array(wavBytes);
   const meta = parseWavMetadata(raw);
   if (!meta || meta.audioFormat !== 1 || meta.bitsPerSample !== 16) {
@@ -1923,6 +1924,7 @@ function splitWavIntoChunks(wavBytes, options = {}) {
   const targetFrames = Math.max(1, Math.round(targetChunkSec * sampleRate));
   const searchFrames = Math.max(0, Math.round(searchWindowSec * sampleRate));
   const minFrames = Math.max(1, Math.round(minChunkSec * sampleRate));
+  const overlapFrames = Math.round(overlapSec * sampleRate);
   const rmsWindowFrames = Math.max(1, Math.round(0.25 * sampleRate));
   const pcmView = new DataView(raw.buffer, raw.byteOffset + dataOffset, totalFrames * blockAlign);
 
@@ -1945,6 +1947,7 @@ function splitWavIntoChunks(wavBytes, options = {}) {
 
   const chunks = [];
   let cursor = 0;
+  let prevChunkStartFrame = 0;
   while (cursor < totalFrames) {
     const remaining = totalFrames - cursor;
     let cutFrame = totalFrames;
@@ -1967,18 +1970,164 @@ function splitWavIntoChunks(wavBytes, options = {}) {
         cutFrame = Math.min(totalFrames - minFrames, Math.max(cursor + minFrames, ideal));
       }
     }
-    const startByte = dataOffset + cursor * blockAlign;
+    const leadFrames = chunks.length > 0 && overlapFrames > 0
+      ? Math.min(overlapFrames, Math.max(0, cursor - prevChunkStartFrame))
+      : 0;
+    const chunkStartFrame = Math.max(0, cursor - leadFrames);
+    const startByte = dataOffset + chunkStartFrame * blockAlign;
     const endByte = dataOffset + cutFrame * blockAlign;
     const pcmSlice = raw.subarray(startByte, endByte);
-    chunks.push({
+    const chunk = {
       bytes: buildWavFromPcm(pcmSlice, sampleRate, channels, bitsPerSample),
-      startSec: Number((cursor / sampleRate).toFixed(3)),
-      durationSec: Number(((cutFrame - cursor) / sampleRate).toFixed(3)),
+      startSec: Number((chunkStartFrame / sampleRate).toFixed(3)),
+      durationSec: Number(((cutFrame - chunkStartFrame) / sampleRate).toFixed(3)),
       mimeType: 'audio/wav',
-    });
+    };
+    if (leadFrames > 0) {
+      chunk.seamSec = Number((cursor / sampleRate).toFixed(3));
+      chunk.overlapLeadSec = Number((leadFrames / sampleRate).toFixed(3));
+    }
+    chunks.push(chunk);
+    prevChunkStartFrame = chunkStartFrame;
     cursor = cutFrame;
   }
   return chunks;
+}
+
+function measureWavSpeechActiveRatio(wavBytes) {
+  const raw = toUint8Array(wavBytes);
+  const meta = parseWavMetadata(raw);
+  if (!meta || meta.audioFormat !== 1 || meta.bitsPerSample !== 16 || meta.dataSize <= 0) {
+    return { activeRatio: 0, maxRms: 0, floorRms: 0, durationSec: 0 };
+  }
+  const { sampleRate, channels, blockAlign, dataOffset, dataSize } = meta;
+  const totalFrames = Math.floor(dataSize / blockAlign);
+  const durationSec = totalFrames / sampleRate;
+  const winFrames = Math.max(1, Math.round(0.25 * sampleRate));
+  const pcmView = new DataView(raw.buffer, raw.byteOffset + dataOffset, totalFrames * blockAlign);
+  const rmsList = [];
+  let maxRms = 0;
+  for (let start = 0; start < totalFrames; start += winFrames) {
+    const end = Math.min(totalFrames, start + winFrames);
+    let sumSq = 0;
+    let count = 0;
+    for (let f = start; f < end; f++) {
+      const base = f * blockAlign;
+      for (let c = 0; c < channels; c++) {
+        const s = pcmView.getInt16(base + c * 2, true) / 32768;
+        sumSq += s * s;
+        count++;
+      }
+    }
+    const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+    if (rms > maxRms) maxRms = rms;
+    rmsList.push(rms);
+  }
+  if (!rmsList.length || maxRms < 0.008) {
+    return { activeRatio: 0, maxRms: Number(maxRms.toFixed(5)), floorRms: 0, durationSec: Number(durationSec.toFixed(3)) };
+  }
+  const sorted = [...rmsList].sort((a, b) => a - b);
+  const floorRms = sorted[Math.floor((sorted.length - 1) * 0.15)];
+  const threshold = Math.max(0.008, floorRms * 2.0);
+  const activeCount = rmsList.filter(r => r >= threshold).length;
+  return {
+    activeRatio: Number((activeCount / rmsList.length).toFixed(4)),
+    maxRms: Number(maxRms.toFixed(5)),
+    floorRms: Number(floorRms.toFixed(5)),
+    durationSec: Number(durationSec.toFixed(3)),
+  };
+}
+
+function normalizeOfflineSeamText(text = '') {
+  return String(text || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function charBigramJaccard(a = '', b = '') {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const setA = new Set();
+  const setB = new Set();
+  for (let i = 0; i < a.length - 1; i++) setA.add(a.slice(i, i + 2));
+  for (let i = 0; i < b.length - 1; i++) setB.add(b.slice(i, i + 2));
+  let inter = 0;
+  for (const bg of setA) if (setB.has(bg)) inter++;
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function dedupeOverlappingOfflineSegments(existingSegments, incomingSegments, seamSec, overlapSec) {
+  if (!Array.isArray(incomingSegments) || !incomingSegments.length) return [];
+  if (!(overlapSec > 0) || !Array.isArray(existingSegments) || !existingSegments.length) {
+    return incomingSegments;
+  }
+  const windowStart = seamSec - overlapSec - 1.0;
+  const windowEnd = seamSec + 1.5;
+  const kept = [];
+
+  for (const seg of incomingSegments) {
+    const sStart = Number.isFinite(seg.start) ? seg.start : 0;
+    const sEnd = Number.isFinite(seg.end) ? Math.max(sStart, seg.end) : sStart;
+    if (sStart >= windowEnd) {
+      kept.push(seg);
+      continue;
+    }
+
+    const normIn = normalizeOfflineSeamText(seg.text);
+    let drop = false;
+    let replaced = false;
+
+    for (let j = existingSegments.length - 1; j >= 0; j--) {
+      const prev = existingSegments[j];
+      const pStart = Number.isFinite(prev.start) ? prev.start : 0;
+      const pEnd = Number.isFinite(prev.end) ? Math.max(pStart, prev.end) : pStart;
+      if (pEnd < windowStart) break;
+
+      const normPrev = normalizeOfflineSeamText(prev.text);
+      const exactOrContained = normIn && normPrev && (
+        normIn === normPrev
+        || (normIn.length >= 6 && normPrev.includes(normIn))
+        || (normPrev.length >= 6 && normIn.includes(normPrev))
+      );
+      const jaccard = charBigramJaccard(normPrev, normIn);
+
+      if (normPrev.length >= 4 && normIn.length > normPrev.length * 1.15) {
+        const prefixLen = Math.max(4, Math.floor(normPrev.length * 0.45));
+        const prevPrefix = normPrev.slice(0, prefixLen);
+        const isLongerContinuation = normIn.includes(prevPrefix) || jaccard >= 0.45;
+        if (isLongerContinuation && j === existingSegments.length - 1) {
+          existingSegments[j] = {
+            ...prev,
+            ...seg,
+            start: Math.min(pStart, sStart),
+            end: Math.max(pEnd, sEnd),
+          };
+          replaced = true;
+          break;
+        }
+      }
+
+      if ((exactOrContained || jaccard >= 0.45) && sStart < seamSec + 0.5) {
+        drop = true;
+        break;
+      }
+
+      const segDur = sEnd - sStart;
+      if (sEnd < seamSec - 0.5 && segDur > 0) {
+        const overlap = Math.min(pEnd, sEnd) - Math.max(pStart, sStart);
+        if (overlap > 0 && overlap / segDur >= 0.6) {
+          drop = true;
+          break;
+        }
+      }
+    }
+
+    if (!drop && !replaced) {
+      kept.push(seg);
+    }
+  }
+
+  return kept;
 }
 
 function parseTimeValue(val) {
@@ -2227,7 +2376,9 @@ async function transcribeAudioOffline({
   signal,
   timeoutMs = 90000,
   retryDelayMs = 1200,
-  targetChunkSec = 75,
+  targetChunkSec = 55,
+  overlapSec = 4,
+  coverageRetry = true,
   onProgress,
   fetchImpl = globalThis.fetch,
 }) {
@@ -2242,6 +2393,8 @@ async function transcribeAudioOffline({
       startSec: Number.isFinite(c.startSec) ? c.startSec : 0,
       durationSec: Number.isFinite(c.durationSec) ? c.durationSec : 0,
       mimeType: c.mimeType || mimeType || 'audio/wav',
+      ...(Number.isFinite(c.seamSec) ? { seamSec: c.seamSec } : {}),
+      ...(Number.isFinite(c.overlapLeadSec) ? { overlapLeadSec: c.overlapLeadSec } : {}),
     }));
   } else {
     const raw = toUint8Array(audioBytes);
@@ -2249,7 +2402,7 @@ async function transcribeAudioOffline({
     const normalizedMime = String(mimeType || 'audio/wav').toLowerCase();
     const isWav = normalizedMime === 'audio/wav' || normalizedMime === 'audio/x-wav' || (raw.byteLength >= 12 && raw[0] === 0x52 && raw[1] === 0x49 && raw[2] === 0x46 && raw[3] === 0x46);
     if (isWav) {
-      chunkList = splitWavIntoChunks(raw, { targetChunkSec });
+      chunkList = splitWavIntoChunks(raw, { targetChunkSec, overlapSec });
     } else {
       if (raw.byteLength > MAX_INLINE_BYTES) {
         throw new Error('Audio file is too large for direct upload. Convert it to WAV or choose a shorter recording.');
@@ -2273,13 +2426,16 @@ async function transcribeAudioOffline({
   const fallbackLanguage = source === 'auto' ? 'auto' : source;
   const sourceLocked = source && source !== 'auto' && Object.hasOwn(LANGUAGES, source);
   const sourceRule = sourceLocked
-    ? `The ENTIRE spoken conversation is in ${LANGUAGES[source]}. Transcribe STRICTLY in ${LANGUAGES[source]} (keep genuine English/technical acronyms or product names as spoken, but NEVER switch to unrelated languages like Vietnamese, Japanese, Thai, Russian, Spanish, Italian, or Turkish).`
+    ? (source === 'en'
+      ? `The ENTIRE spoken conversation is in ${LANGUAGES[source]}. Transcribe STRICTLY in ${LANGUAGES[source]} (keep proper nouns/acronyms as spoken, and NEVER switch to unrelated languages like Vietnamese, Japanese, Thai, Russian, Spanish, Italian, or Turkish).`
+      : `The primary spoken language of this conversation is ${LANGUAGES[source]}. Transcribe ${LANGUAGES[source]} speech strictly in ${LANGUAGES[source]}. If speakers genuinely switch into English (technical terms, product names, or full English sentences/discussions), transcribe that English verbatim in English. NEVER switch to or hallucinate unrelated languages (such as Vietnamese, Japanese, Thai, Russian, Spanish, Italian, or Turkish) on background noise or unclear audio.`)
     : 'Detect the spoken language(s) accurately and keep each utterance in the language actually spoken.';
   const glossaryHint = glossaryPromptSuffix(customVocabulary, 80);
   const targetName = LANGUAGES[target];
 
   const asrSystemPrompt = `You are a precision verbatim speech transcriber and speaker diarizer. Focus 100% on hearing the EXACT spoken words and separating every speaker turn accurately. ${sourceRule}${glossaryHint}
 Rules:
+- Cover the ENTIRE clip from 00:00 to the end — transcribe quieter/distant speakerphone voices, rapid speaker switches, and brief replies without skipping quiet sections or summarizing.
 - Transcribe EVERY foreground spoken word verbatim—including quieter/distant speakers, rapid banter, and 1-word replies. Do NOT paraphrase or guess missing words.
 - START A NEW SEGMENT EVERY TIME THE SPEAKER CHANGES. NEVER combine two different speakers in the same segment, even for rapid back-and-forth Q&A or 1-word answers like "Thor." or "Yeah.". Only group consecutive sentences spoken by the SAME speaker into one segment (1-4 sentences).
 - Assign 0-based integer "speaker" indices (0, 1, 2...) consistently across the clip, or null if indistinguishable. Keep speaker numbers consistent with any previous context provided.
@@ -2293,21 +2449,11 @@ Rules:
   const contextParagraphs = [];
   let modelUsed = attemptModels[0] || DEFAULT_POLISH_MODEL;
 
-  for (let i = 0; i < chunkList.length; i++) {
-    if (signal?.aborted) throw signal.reason || new DOMException('Aborted', 'AbortError');
-    const chunk = chunkList[i];
-    onProgress?.({
-      stage: 'transcribing',
-      chunkIndex: i,
-      chunkCount: chunkList.length,
-      percent: Math.round((i / chunkList.length) * 100),
-      model: modelUsed,
-    });
-
-    const contextBlock = contextParagraphs.length
-      ? `Previous transcript context (for speaker continuity, names, and terminology ONLY — do NOT repeat these lines):\n${contextParagraphs.slice(-4).map((p, idx) => `${idx + 1}. ${p}`).join('\n')}\n\n`
+  const transcribeSingleChunk = async (chunk, partIndex, partTotal, rollingContext) => {
+    const contextBlock = rollingContext.length
+      ? `Previous transcript context (for speaker continuity, names, and terminology ONLY — do NOT repeat these lines):\n${rollingContext.slice(-4).map((p, idx) => `${idx + 1}. ${p}`).join('\n')}\n\n`
       : '';
-    const partLabel = chunkList.length > 1 ? `Audio part ${i + 1} of ${chunkList.length} (starting at ${timestamp(chunk.startSec).slice(0, 8)} in the full recording).\n` : '';
+    const partLabel = partTotal > 1 ? `Audio part ${partIndex + 1} of ${partTotal} (starting at ${timestamp(chunk.startSec).slice(0, 8)} in the full recording).\n` : '';
     const durationHint = chunk.durationSec >= 5
       ? `Clip duration: ${timestamp(chunk.durationSec).slice(3, 8)} (${Math.round(chunk.durationSec)}s). Timestamps must stay between "00:00" and "${timestamp(chunk.durationSec).slice(3, 8)}".\n`
       : '';
@@ -2393,8 +2539,75 @@ Rules:
         refined: true,
       });
     }
-    const cleanChunk = dropOfflineHallucinationBlips(filteredChunk);
-    for (const cleanSeg of cleanChunk) {
+    return dropOfflineHallucinationBlips(filteredChunk);
+  };
+
+  for (let i = 0; i < chunkList.length; i++) {
+    if (signal?.aborted) throw signal.reason || new DOMException('Aborted', 'AbortError');
+    const chunk = chunkList[i];
+    onProgress?.({
+      stage: 'transcribing',
+      chunkIndex: i,
+      chunkCount: chunkList.length,
+      percent: Math.round((i / chunkList.length) * 100),
+      model: modelUsed,
+    });
+
+    let cleanChunk = await transcribeSingleChunk(chunk, i, chunkList.length, contextParagraphs);
+
+    // Sparse-chunk coverage retry: if a speech-active >= 30s WAV chunk returned
+    // suspiciously few characters, re-run as two overlapping sub-chunks.
+    const totalChars = cleanChunk.reduce((sum, s) => sum + (s.text || '').trim().length, 0);
+    const minExpectedChars = Math.max(25, Math.round((chunk.durationSec || 0) * 0.7));
+    if (
+      coverageRetry !== false
+      && !chunk.isSubChunk
+      && chunk.durationSec >= 30
+      && totalChars < minExpectedChars
+    ) {
+      const activity = measureWavSpeechActiveRatio(chunk.bytes);
+      if (activity.activeRatio >= 0.25 && activity.maxRms >= 0.015) {
+        const subChunks = splitWavIntoChunks(chunk.bytes, {
+          targetChunkSec: Math.ceil(chunk.durationSec / 2),
+          searchWindowSec: 4,
+          minChunkSec: 8,
+          overlapSec: 3,
+        });
+        if (subChunks.length >= 2) {
+          const recovered = [];
+          const subContext = [...contextParagraphs];
+          for (let si = 0; si < subChunks.length; si++) {
+            const sub = {
+              ...subChunks[si],
+              startSec: Number(((chunk.startSec || 0) + (subChunks[si].startSec || 0)).toFixed(3)),
+              ...(Number.isFinite(subChunks[si].seamSec)
+                ? { seamSec: Number(((chunk.startSec || 0) + subChunks[si].seamSec).toFixed(3)) }
+                : {}),
+              isSubChunk: true,
+            };
+            const subResult = await transcribeSingleChunk(sub, i, chunkList.length, subContext);
+            const dedupedSub = sub.overlapLeadSec > 0
+              ? dedupeOverlappingOfflineSegments(recovered, subResult, sub.seamSec, sub.overlapLeadSec)
+              : subResult;
+            for (const subSeg of dedupedSub) {
+              recovered.push(subSeg);
+              const spkPrefix = subSeg.speaker !== null ? `Speaker ${subSeg.speaker + 1}: ` : '';
+              subContext.push(`${spkPrefix}${subSeg.text.slice(0, 360)}`);
+            }
+          }
+          const recoveredChars = recovered.reduce((sum, s) => sum + (s.text || '').trim().length, 0);
+          if (recoveredChars > totalChars) {
+            cleanChunk = recovered;
+          }
+        }
+      }
+    }
+
+    const dedupedChunk = chunk.overlapLeadSec > 0 && Number.isFinite(chunk.seamSec)
+      ? dedupeOverlappingOfflineSegments(allSegments, cleanChunk, chunk.seamSec, chunk.overlapLeadSec)
+      : cleanChunk;
+
+    for (const cleanSeg of dedupedChunk) {
       allSegments.push(cleanSeg);
       const spkPrefix = cleanSeg.speaker !== null ? `Speaker ${cleanSeg.speaker + 1}: ` : '';
       contextParagraphs.push(`${spkPrefix}${cleanSeg.text.slice(0, 360)}`);
@@ -2626,6 +2839,8 @@ export {
   transcribeWithGemini,
   transcribeWithGroq,
   splitWavIntoChunks,
+  measureWavSpeechActiveRatio,
+  dedupeOverlappingOfflineSegments,
   parseOfflineTranscriptResponse,
   dropOfflineHallucinationBlips,
   transcribeAudioOffline,
