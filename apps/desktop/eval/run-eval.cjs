@@ -63,6 +63,11 @@ function parseArgs(argv) {
     verifyPrBaselinePath: '',
     live: false,
     liveMode: 'offline',
+    noiseMode: '',
+    withWorklet: false,
+    isolatedTrans: true,
+    liveMinStt: 0,
+    liveMinTrans: 0,
     useJudge: true,
     json: false,
     noWrite: false,
@@ -83,6 +88,11 @@ function parseArgs(argv) {
     else if (a === '--verify-pr-baseline') opts.verifyPrBaselinePath = argv[++i] || '';
     else if (a === '--live') opts.live = true;
     else if (a === '--live-mode') opts.liveMode = argv[++i] || 'offline';
+    else if (a === '--noise-mode') opts.noiseMode = argv[++i] || '';
+    else if (a === '--with-worklet') opts.withWorklet = true;
+    else if (a === '--no-isolated-trans') opts.isolatedTrans = false;
+    else if (a === '--live-min-stt') opts.liveMinStt = Number(argv[++i]) || 0;
+    else if (a === '--live-min-trans') opts.liveMinTrans = Number(argv[++i]) || 0;
     else if (a === '--no-judge') opts.useJudge = false;
     else if (a === '--json') opts.json = true;
     else if (a === '--no-write') opts.noWrite = true;
@@ -1141,8 +1151,17 @@ async function main() {
       target: opts.target,
       ref: opts.ref,
       liveMode: opts.liveMode,
+      noiseMode: opts.noiseMode,
+      runThroughWorklet: opts.withWorklet,
+      evalIsolatedTranslation: opts.isolatedTrans,
+      minSttScore: opts.liveMinStt,
+      minTranslationScore: opts.liveMinTrans,
       useJudge: opts.useJudge,
     });
+    if (report.live && report.live.thresholdsPassed === false) {
+      report.passed = false;
+      for (const msg of report.live.thresholdFailures || []) console.error(`LIVE THRESHOLD FAIL: ${msg}`);
+    }
   }
 
   const evalDir = path.join(ROOT_DIR, 'eval');
