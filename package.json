@@ -15,6 +15,7 @@
     "test:ios:unit": "npm --prefix apps/ios run test:unit",
     "eval:desktop": "node apps/desktop/eval/run-eval.cjs --strict",
     "eval:ios": "node apps/ios/eval/run-eval.mjs --strict",
+    "eval:live": "node apps/desktop/eval/run-eval.cjs --live --live-mode both --with-worklet --noise-mode far-field",
     "eval:strict": "npm run eval:desktop && npm run eval:ios",
     "desktop:start": "npm --prefix apps/desktop start",
     "desktop:dist": "npm --prefix apps/desktop run dist"

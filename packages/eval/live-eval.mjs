@@ -4,12 +4,18 @@ import {
   DEFAULT_POLISH_MODEL,
   DEFAULT_GEMINI_MODEL,
   LANGUAGES,
+  translate,
   transcribeAudioOffline,
   summarizeConversation,
 } from '../core/core.mjs';
 import { SpeechSession } from '../core/speech.mjs';
+import { PcmGateCore } from '../core/audio-worklet.mjs';
 import {
   computeCer,
+  computeAlignmentStats,
+  computeTurnCoverage,
+  computeSttCompletenessScore,
+  computeCodeSwitchPreservation,
   scoreCer,
   scoreLinear,
   computeCharNgramF1,
@@ -104,6 +110,7 @@ export async function evaluateLiveStreamTrack({
   target = 'en',
   model = DEFAULT_POLISH_MODEL,
   noiseMode = '',
+  runThroughWorklet = false,
   pace = 1.0,
   waitAfterStopMs = 2500,
   fetchImpl = globalThis.fetch,
@@ -116,6 +123,7 @@ export async function evaluateLiveStreamTrack({
       skipped: true,
       reason: 'Non-WAV file cannot be streamed directly as PCM16',
       streamScore: 0,
+      sttScore: 0,
       segments: [],
     };
   }
@@ -123,6 +131,10 @@ export async function evaluateLiveStreamTrack({
   const durationSec = Number(track.durationSec) > 0 ? Number(track.durationSec) : info.durationSec;
   const firstSpeechSec = Number(track.turns?.[0]?.start ?? track.noiseIntroSec ?? 0);
   const source = track.source || 'ko';
+  const effectiveNoiseMode = noiseMode || (track.id.includes('scrum') ? 'far-field' : 'voice-focus');
+  const gateCore = (runThroughWorklet || noiseMode === 'far-field' || noiseMode === 'voice-focus')
+    ? new PcmGateCore({ sampleRate: info.sampleRate, noiseMode: effectiveNoiseMode })
+    : null;
 
   const segMap = new Map();
   const prevTrans = new Map();
@@ -139,7 +151,7 @@ export async function evaluateLiveStreamTrack({
       target,
       model: DEFAULT_GEMINI_MODEL,
       polishModel: model,
-      noiseMode: noiseMode || (track.id.includes('scrum') ? 'far-field' : 'voice-focus'),
+      noiseMode: effectiveNoiseMode,
       liveInterval: 1500,
     },
     { gemini: key },
@@ -149,6 +161,8 @@ export async function evaluateLiveStreamTrack({
         if (firstCaptionAt === null) firstCaptionAt = now;
         const prev = segMap.get(event.segment.id) || {};
         segMap.set(event.segment.id, { ...prev, ...event.segment });
+      } else if (event.type === 'segment-remove' && event.id) {
+        segMap.delete(event.id);
       } else if ((event.type === 'translation' || event.type === 'translation-refine') && event.id) {
         if (firstTransAt === null && event.text?.trim()) firstTransAt = now;
         const prev = prevTrans.get(event.id) || '';
@@ -174,8 +188,23 @@ export async function evaluateLiveStreamTrack({
     const packetDelayMs = pace === Infinity ? 0 : Math.max(0, Math.round(64 / Math.max(0.1, pace)));
     for (let off = 0; off < pcm.byteLength; off += packetBytes) {
       const slice = pcm.subarray(off, Math.min(pcm.byteLength, off + packetBytes));
-      session.audio(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength));
+      if (gateCore) {
+        const sampleCount = Math.floor(slice.byteLength / 2);
+        const dv = new DataView(slice.buffer, slice.byteOffset, sampleCount * 2);
+        const f32 = new Float32Array(sampleCount);
+        for (let i = 0; i < sampleCount; i++) f32[i] = dv.getInt16(i * 2, true) / 32768;
+        const packets = gateCore.process(f32);
+        for (const pkt of packets) {
+          if (pkt?.audio?.byteLength) session.audio(pkt.audio);
+        }
+      } else {
+        session.audio(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength));
+      }
       if (packetDelayMs > 0) await sleep(packetDelayMs);
+    }
+    if (gateCore) {
+      const tail = gateCore.flush();
+      if (tail?.audio?.byteLength) session.audio(tail.audio);
     }
     session.stop();
     if (waitAfterStopMs > 0) await sleep(waitAfterStopMs);
@@ -185,9 +214,16 @@ export async function evaluateLiveStreamTrack({
 
   const segments = [...segMap.values()].filter(s => s.final !== false && s.text?.trim());
   const fullText = segments.map(s => s.text.trim()).join(' ').trim();
-  const liveCer = track.groundTruth ? computeCer(fullText, track.groundTruth) : null;
-  const liveAsrScore = liveCer !== null ? scoreCer(liveCer) : (fullText.length > 0 ? 100 : 0);
-  const livePurityScore = computeForeignContaminationRate(fullText, source).cleanScore;
+  const stt = computeSttCompletenessScore({
+    hypothesis: fullText,
+    reference: track.groundTruth || '',
+    segments,
+    turns: track.turns || [],
+    source,
+  });
+  const liveCer = stt.cer;
+  const liveAsrScore = stt.verbatimAccuracy;
+  const livePurityScore = stt.purityScore;
 
   const speechOnsetOffsetMs = Math.round(firstSpeechSec * 1000);
   const ttftMs = firstCaptionAt !== null ? Math.max(0, firstCaptionAt - startedAt - speechOnsetOffsetMs) : 10000;
@@ -200,16 +236,25 @@ export async function evaluateLiveStreamTrack({
   const cohesionScore = segments.length === 0 ? 0 : scoreLinear(avgWords, 2, 14);
 
   const streamScore = Number((
-    liveAsrScore * 0.35
-    + livePurityScore * 0.20
-    + ttftScore * 0.15
-    + transLagScore * 0.10
-    + stabilityScore * 0.10
-    + cohesionScore * 0.10
+    stt.score * 0.65
+    + ttftScore * 0.12
+    + transLagScore * 0.08
+    + stabilityScore * 0.08
+    + cohesionScore * 0.07
   ).toFixed(2));
 
   return {
     skipped: false,
+    usedWorklet: Boolean(gateCore),
+    sttScore: stt.score,
+    contentRecall: stt.contentRecall,
+    deletionRate: stt.deletionRate,
+    insertionRate: stt.insertionRate,
+    turnCoverage: stt.turnCoverage,
+    coveredTurns: stt.coveredTurns,
+    totalTurns: stt.totalTurns,
+    missedTurns: stt.missedTurns,
+    sttCapped: stt.capped,
     liveCer,
     liveAsrScore,
     livePurityScore,
@@ -256,8 +301,15 @@ export async function evaluateOfflineTrack({
   const segments = offline.segments || [];
   const fullText = segments.map(s => s.text || '').join(' ').trim();
 
-  const cer = track.groundTruth ? computeCer(fullText, track.groundTruth) : null;
-  const offlineAsrScore = cer !== null ? scoreCer(cer) : (fullText.length > 0 ? 100 : 0);
+  const stt = computeSttCompletenessScore({
+    hypothesis: fullText,
+    reference: track.groundTruth || '',
+    segments,
+    turns: track.turns || [],
+    source,
+  });
+  const cer = stt.cer;
+  const offlineAsrScore = stt.verbatimAccuracy;
   const purity = computeForeignContaminationRate(fullText, source);
   const diar = computeDiarizationTurnF1(segments, track.turns || []);
   const ts = computeTimestampMae(segments, track.turns || [], durationSec);
@@ -279,11 +331,10 @@ export async function evaluateOfflineTrack({
   const rtfScore = scoreLinear(rtf, 2.0, 0.25);
 
   const offlineScore = Number((
-    offlineAsrScore * 0.40
-    + purity.cleanScore * 0.20
+    stt.score * 0.55
     + diar.score * 0.15
     + ts.score * 0.10
-    + introRejectionScore * 0.05
+    + introRejectionScore * 0.10
     + rtfScore * 0.10
   ).toFixed(2));
 
@@ -291,6 +342,15 @@ export async function evaluateOfflineTrack({
     durationSec,
     segments,
     fullText,
+    sttScore: stt.score,
+    contentRecall: stt.contentRecall,
+    deletionRate: stt.deletionRate,
+    insertionRate: stt.insertionRate,
+    turnCoverage: stt.turnCoverage,
+    coveredTurns: stt.coveredTurns,
+    totalTurns: stt.totalTurns,
+    missedTurns: stt.missedTurns,
+    sttCapped: stt.capped,
     cer,
     offlineAsrScore,
     purityScore: purity.cleanScore,
@@ -321,15 +381,29 @@ export async function evaluateTranslationQuality({
   fetchImpl = globalThis.fetch,
   useJudge = true,
 }) {
-  if (!segments.length) return { score: 0, charNgramF1: 0, termRecall: 0, judgeScore: null, completeness: 0 };
+  if (!segments.length) {
+    return {
+      score: 0,
+      segmentCoverage: 0,
+      completeness: 0,
+      charNgramF1: 0,
+      termRecall: 0,
+      codeSwitchScore: 0,
+      lexicalScore: 0,
+      judgeScore: null,
+      judgeDetail: null,
+    };
+  }
   const joinedSource = segments.map(s => s.text || '').join(' ').trim();
   const joinedTrans = segments.map(s => s.translation || '').join(' ').trim();
-  const nonEmpty = segments.filter(s => String(s.translation || '').trim().length > 0).length;
-  const completeness = Number(((nonEmpty / segments.length) * 100).toFixed(2));
+  const completedCount = segments.filter(s => String(s.translation || '').trim().length > 0 && s.done !== false).length;
+  const segmentCoverage = Number(((completedCount / segments.length) * 100).toFixed(2));
+  const completeness = segmentCoverage;
 
   const hasRef = Boolean(track.referenceTranslation && track.referenceTranslation.trim());
-  const charNgramF1 = hasRef ? computeCharNgramF1(joinedTrans, track.referenceTranslation, 4) : completeness;
-  const termRecall = track.keyTerms?.length ? computeTermRecall(joinedTrans, track.keyTerms) : completeness;
+  const charNgramF1 = hasRef ? computeCharNgramF1(joinedTrans, track.referenceTranslation, 4) : segmentCoverage;
+  const termRecall = track.keyTerms?.length ? computeTermRecall(joinedTrans, track.keyTerms) : segmentCoverage;
+  const codeSwitchScore = computeCodeSwitchPreservation(segments, track.turns || [], target);
   const lexicalScore = Number((0.65 * charNgramF1 + 0.35 * termRecall).toFixed(2));
 
   let judgeScore = null;
@@ -364,10 +438,67 @@ export async function evaluateTranslationQuality({
     }
   }
 
-  const score = judgeScore !== null
-    ? Number((0.40 * lexicalScore + 0.60 * judgeScore).toFixed(2))
-    : lexicalScore;
-  return { score, charNgramF1, termRecall, lexicalScore, judgeScore, judgeDetail, completeness };
+  const semanticScore = judgeScore !== null
+    ? Number((0.40 * charNgramF1 + 0.60 * judgeScore).toFixed(2))
+    : charNgramF1;
+  const score = Number((0.25 * segmentCoverage + 0.30 * termRecall + 0.30 * semanticScore + 0.15 * codeSwitchScore).toFixed(2));
+  return { score, segmentCoverage, completeness, charNgramF1, termRecall, codeSwitchScore, lexicalScore, judgeScore, judgeDetail };
+}
+
+export async function evaluateIsolatedTranslation({
+  track,
+  source = 'ko',
+  target = 'en',
+  key,
+  model = DEFAULT_GEMINI_MODEL,
+  fetchImpl = globalThis.fetch,
+  useJudge = true,
+}) {
+  const goldTurns = (Array.isArray(track?.turns) ? track.turns : [])
+    .filter(t => String(t?.text || '').trim().length > 0)
+    .map((t, idx) => ({
+      id: `gold-${idx + 1}`,
+      start: Number(t.start) || 0,
+      end: Number(t.end) || 0,
+      speaker: idx,
+      text: String(t.text).trim(),
+    }));
+  const inputs = goldTurns.length > 0
+    ? goldTurns
+    : (String(track?.groundTruth || '').trim()
+      ? [{ id: 'gold-1', start: 0, end: Number(track.durationSec) || 0, speaker: 0, text: String(track.groundTruth).trim() }]
+      : []);
+
+  if (!inputs.length) return { skipped: true, score: null };
+
+  const translatedSegments = [];
+  for (const item of inputs) {
+    try {
+      const text = await translate({
+        text: item.text,
+        source,
+        target,
+        model,
+        key,
+        fetchImpl,
+      });
+      translatedSegments.push({ ...item, translation: text || '', done: Boolean(text && text.trim()) });
+    } catch {
+      translatedSegments.push({ ...item, translation: '', done: false });
+    }
+  }
+
+  const transRes = await evaluateTranslationQuality({
+    segments: translatedSegments,
+    track,
+    source,
+    target,
+    key,
+    model,
+    fetchImpl,
+    useJudge,
+  });
+  return { skipped: false, ...transRes, segmentCount: translatedSegments.length };
 }
 
 export async function evaluateSummaryQuality({
@@ -466,6 +597,9 @@ export async function evaluateLiveTrack({
   model = DEFAULT_POLISH_MODEL,
   fallbackModels = [DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'],
   liveMode = 'offline',
+  noiseMode = '',
+  runThroughWorklet = false,
+  evalIsolatedTranslation = true,
   useJudge = true,
   pace = 1.0,
   waitAfterStopMs = 2500,
@@ -475,7 +609,18 @@ export async function evaluateLiveTrack({
   const source = track.source || 'ko';
   let streamRes = null;
   if (liveMode === 'stream' || liveMode === 'both') {
-    streamRes = await evaluateLiveStreamTrack({ track, key, target, model, pace, waitAfterStopMs, fetchImpl, WebSocketImpl });
+    streamRes = await evaluateLiveStreamTrack({
+      track,
+      key,
+      target,
+      model,
+      noiseMode,
+      runThroughWorklet,
+      pace,
+      waitAfterStopMs,
+      fetchImpl,
+      WebSocketImpl,
+    });
   }
 
   let offRes = null;
@@ -485,6 +630,10 @@ export async function evaluateLiveTrack({
 
   const primarySegs = offRes ? offRes.segments : (streamRes?.segments || []);
   const transRes = await evaluateTranslationQuality({ segments: primarySegs, track, source, target, key, model, fetchImpl, useJudge });
+  let isoTransRes = null;
+  if (evalIsolatedTranslation && track.groundTruth && target !== source) {
+    isoTransRes = await evaluateIsolatedTranslation({ track, source, target, key, model: DEFAULT_GEMINI_MODEL, fetchImpl, useJudge });
+  }
   const sumRes = await evaluateSummaryQuality({ segments: primarySegs, track, source, target, key, model, fallbackModels, fetchImpl, useJudge });
 
   const cerUplift = (streamRes && !streamRes.skipped && streamRes.liveCer !== null && offRes && offRes.cer !== null)
@@ -499,6 +648,7 @@ export async function evaluateLiveTrack({
   const totalW = scoreParts.reduce((a, p) => a + p.w, 0);
   const trackScore = Number((scoreParts.reduce((a, p) => a + p.w * p.v, 0) / totalW).toFixed(2));
 
+  const primaryStt = offRes || (streamRes && !streamRes.skipped ? streamRes : null);
   return {
     id: track.id,
     title: track.title || track.id,
@@ -508,6 +658,14 @@ export async function evaluateLiveTrack({
     segmentCount: primarySegs.length,
     detectedSpeakers: offRes?.detectedSpeakers || 0,
     expectedSpeakers: offRes?.expectedSpeakers || Number(track.expectedSpeakers) || 1,
+    offlineSttScore: offRes ? offRes.sttScore : null,
+    liveSttScore: streamRes && !streamRes.skipped ? streamRes.sttScore : null,
+    contentRecall: primaryStt?.contentRecall ?? null,
+    deletionRate: primaryStt?.deletionRate ?? null,
+    turnCoverage: primaryStt?.turnCoverage ?? null,
+    coveredTurns: primaryStt?.coveredTurns ?? 0,
+    totalTurns: primaryStt?.totalTurns ?? 0,
+    missedTurns: primaryStt?.missedTurns || [],
     cer: offRes?.cer ?? null,
     liveCer: streamRes && !streamRes.skipped ? streamRes.liveCer : null,
     cerUplift,
@@ -520,6 +678,8 @@ export async function evaluateLiveTrack({
     introFalseSpeechSec: offRes?.introFalseSpeechSec ?? 0,
     translationScore: transRes.score,
     translationDetail: transRes,
+    isolatedTranslationScore: isoTransRes && !isoTransRes.skipped ? isoTransRes.score : null,
+    isolatedTranslationDetail: isoTransRes,
     summaryStatus: sumRes.summaryStatus,
     summaryScore: sumRes.score,
     summaryDetail: sumRes,
@@ -543,6 +703,11 @@ export async function runLiveAudioEval({
   target = 'en',
   ref = '',
   liveMode = 'offline',
+  noiseMode = '',
+  runThroughWorklet = false,
+  evalIsolatedTranslation = true,
+  minSttScore = 0,
+  minTranslationScore = 0,
   useJudge = true,
   model = DEFAULT_POLISH_MODEL,
   fallbackModels = [DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'],
@@ -561,7 +726,20 @@ export async function runLiveAudioEval({
 
   const results = [];
   for (const track of selected) {
-    results.push(await evaluateLiveTrack({ track, key, target, model, fallbackModels, liveMode, useJudge, fetchImpl, WebSocketImpl }));
+    results.push(await evaluateLiveTrack({
+      track,
+      key,
+      target,
+      model,
+      fallbackModels,
+      liveMode,
+      noiseMode,
+      runThroughWorklet,
+      evalIsolatedTranslation,
+      useJudge,
+      fetchImpl,
+      WebSocketImpl,
+    }));
   }
 
   const avg = arr => arr.length ? Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)) : 0;
@@ -571,31 +749,50 @@ export async function runLiveAudioEval({
   const avgPurity = avg(results.map(r => r.purityScore));
   const avgRtf = Number((results.reduce((a, b) => a + (b.rtf || 0), 0) / results.length).toFixed(3));
 
+  const liveSttVals = results.map(r => r.liveSttScore).filter(v => v !== null && Number.isFinite(v));
+  const offSttVals = results.map(r => r.offlineSttScore).filter(v => v !== null && Number.isFinite(v));
+  const isoTransVals = results.map(r => r.isolatedTranslationScore).filter(v => v !== null && Number.isFinite(v));
+  const recallVals = results.map(r => r.contentRecall).filter(v => v !== null && Number.isFinite(v));
+  const delVals = results.map(r => r.deletionRate).filter(v => v !== null && Number.isFinite(v));
+
+  const sttLiveScore = liveSttVals.length ? avg(liveSttVals) : null;
+  const sttOfflineScore = offSttVals.length ? avg(offSttVals) : null;
+  const translationE2eScore = avg(results.map(r => r.translationScore));
+  const translationIsolatedScore = isoTransVals.length ? avg(isoTransVals) : null;
+  const avgRecall = recallVals.length ? avg(recallVals) : null;
+  const avgDeletionRate = delVals.length ? Number((delVals.reduce((a, b) => a + b, 0) / delVals.length).toFixed(4)) : null;
+
   const dimensions = [];
-  const streamScores = results.filter(r => r.streamDetail && !r.streamDetail.skipped).map(r => r.streamDetail.streamScore);
-  if (streamScores.length) {
-    const avgLiveCer = results.map(r => r.liveCer).filter(v => v !== null);
+  if (sttLiveScore !== null) {
     dimensions.push({
-      id: 'live_streaming_ai',
-      name: 'Live Streaming AI',
-      score: avg(streamScores),
-      summary: `liveCER=${avgLiveCer.length ? `${(avg(avgLiveCer) * 100).toFixed(1)}%` : 'n/a'}`,
+      id: 'stt_live_completeness',
+      name: 'Live STT Completeness',
+      score: sttLiveScore,
+      summary: `liveSTT=${sttLiveScore.toFixed(1)} · worklet=${runThroughWorklet || Boolean(noiseMode)}`,
     });
   }
-  if (liveMode === 'offline' || liveMode === 'both') {
+  if (sttOfflineScore !== null) {
     dimensions.push({
-      id: 'offline_refinement_ai',
-      name: 'Offline Refinement AI',
-      score: avg(results.map(r => Number(((r.asrScore * 0.5 + r.purityScore * 0.25 + r.diarizationScore * 0.15 + r.timestampScore * 0.10)).toFixed(2)))),
-      summary: `offCER=${(avgCer * 100).toFixed(1)}% · diar=${avg(results.map(r => r.diarizationScore)).toFixed(0)}`,
+      id: 'stt_offline_completeness',
+      name: 'Offline STT Completeness',
+      score: sttOfflineScore,
+      summary: `recall=${avgRecall != null ? `${avgRecall.toFixed(1)}%` : 'n/a'} · del=${avgDeletionRate != null ? `${(avgDeletionRate * 100).toFixed(1)}%` : 'n/a'} · offCER=${(avgCer * 100).toFixed(1)}%`,
     });
   }
   dimensions.push({
-    id: 'translation_quality_ai',
-    name: 'Translation Quality AI',
-    score: avg(results.map(r => r.translationScore)),
-    summary: `chrF+terms${useJudge ? '+judge' : ''} across ${results.length} track(s)`,
+    id: 'translation_e2e_quality',
+    name: 'Translation (End-to-End)',
+    score: translationE2eScore,
+    summary: `coverage+terms+chrF+cs${useJudge ? '+judge' : ''}`,
   });
+  if (translationIsolatedScore !== null) {
+    dimensions.push({
+      id: 'translation_isolated_quality',
+      name: 'Translation (Isolated)',
+      score: translationIsolatedScore,
+      summary: `clean gold transcript -> translate()`,
+    });
+  }
   dimensions.push({
     id: 'summary_quality_ai',
     name: 'Summary Quality (3-Level)',
@@ -603,5 +800,30 @@ export async function runLiveAudioEval({
     summary: `fact-recall+scaling across ${results.length} track(s)`,
   });
 
-  return { liveMode, overallScore, avgCer, avgPurity, avgRtf, dimensions, tracks: results };
+  const primarySttScore = sttOfflineScore ?? sttLiveScore ?? 0;
+  const thresholdFailures = [];
+  if (minSttScore > 0 && primarySttScore < minSttScore) {
+    thresholdFailures.push(`STT completeness ${primarySttScore.toFixed(1)} < min ${minSttScore}`);
+  }
+  if (minTranslationScore > 0 && translationE2eScore < minTranslationScore) {
+    thresholdFailures.push(`Translation score ${translationE2eScore.toFixed(1)} < min ${minTranslationScore}`);
+  }
+
+  return {
+    liveMode,
+    overallScore,
+    sttOfflineScore,
+    sttLiveScore,
+    translationE2eScore,
+    translationIsolatedScore,
+    avgRecall,
+    avgDeletionRate,
+    avgCer,
+    avgPurity,
+    avgRtf,
+    thresholdsPassed: thresholdFailures.length === 0,
+    thresholdFailures,
+    dimensions,
+    tracks: results,
+  };
 }

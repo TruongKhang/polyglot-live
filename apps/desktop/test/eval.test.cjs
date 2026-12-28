@@ -7,6 +7,10 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const {
   computeCer,
+  computeAlignmentStats,
+  computeTurnCoverage,
+  computeSttCompletenessScore,
+  computeCodeSwitchPreservation,
   scoreCer,
   scoreLinear,
   computeCharNgramF1,
@@ -19,6 +23,8 @@ const {
   computeWeightedScore,
   compareAgainstBaseline,
   validateBaselineRatchet,
+  formatConsoleTable,
+  formatMarkdownReport,
 } = require('../eval/scoring.cjs');
 const { HALLUCINATION_CASES, HOLDOUT_HYGIENE_CASES, BLIP_CASES, TIMESTAMP_CASES, discoverLiveTracks } = require('../eval/cases.cjs');
 const { TRACK_REFERENCES } = require('../eval/references.cjs');
@@ -427,4 +433,147 @@ test('PR workflow files and strict CI eval configuration are present and wired c
   ]) {
     assert.ok(fs.existsSync(path.join(repoRoot, rel)), `missing required workflow file: ${rel}`);
   }
+});
+
+test('STT and translation completeness scorers penalize drops, detect missed turns, preserve code-switching, and support worklet-in-the-loop live eval', async () => {
+  // 1. Exact 100% alignment
+  const exact = computeAlignmentStats('안녕하세요 반갑습니다', '안녕하세요 반갑습니다!');
+  assert.equal(exact.deletionRate, 0);
+  assert.equal(exact.recall, 100);
+  assert.equal(exact.cer, 0);
+
+  // 2. 50% deletion triggers coverage cap
+  const halfDrop = computeSttCompletenessScore({
+    hypothesis: '안녕하세요',
+    reference: '안녕하세요반갑습니다',
+    segments: [{ start: 0, end: 2, text: '안녕하세요' }],
+    turns: [
+      { start: 0, end: 2, speaker: 'A', text: '안녕하세요' },
+      { start: 4, end: 6, speaker: 'B', text: '반갑습니다' },
+    ],
+    source: 'ko',
+  });
+  assert.equal(halfDrop.deletionRate, 0.5);
+  assert.equal(halfDrop.contentRecall, 50);
+  assert.equal(halfDrop.coveredTurns, 1);
+  assert.equal(halfDrop.missedTurns.length, 1);
+  assert.equal(halfDrop.capped, true);
+  assert.ok(halfDrop.score <= 50, `expected capped STT score <= 50, got ${halfDrop.score}`);
+
+  // 3. Ideal 100% STT score = 100
+  const ideal = computeSttCompletenessScore({
+    hypothesis: '안녕하세요 반갑습니다',
+    reference: '안녕하세요 반갑습니다',
+    segments: [
+      { start: 0, end: 2, text: '안녕하세요' },
+      { start: 4, end: 6, text: '반갑습니다' },
+    ],
+    turns: [
+      { start: 0, end: 2, speaker: 'A', text: '안녕하세요' },
+      { start: 4, end: 6, speaker: 'B', text: '반갑습니다' },
+    ],
+    source: 'ko',
+  });
+  assert.equal(ideal.score, 100);
+  assert.equal(ideal.capped, false);
+
+  // 4. Turn coverage & translatedSegmentPct
+  const tc = computeTurnCoverage(
+    [{ start: 0, end: 2, text: '안녕하세요', translation: 'Hello', done: true }],
+    [{ start: 0, end: 2, speaker: 'A', text: '안녕하세요' }, { start: 8, end: 11, speaker: 'B', text: '오늘 회의 종료' }],
+  );
+  assert.equal(tc.coveredTurns, 1);
+  assert.equal(tc.translatedSegmentPct, 100);
+  assert.equal(tc.missedTurns.length, 1);
+
+  // 5. Code-switch preservation
+  const csTurns = [{ start: 10, end: 15, speaker: 'User', text: 'We keep withdraw flag in database.' }];
+  assert.equal(computeCodeSwitchPreservation([{ start: 10, end: 15, text: 'We keep withdraw flag in database.', translation: 'We keep withdraw flag in database.' }], csTurns, 'en'), 100);
+  assert.equal(computeCodeSwitchPreservation([], csTurns, 'en'), 0);
+
+  // 6. End-to-end evaluateLiveTrack with runThroughWorklet + isolated translation + report formatters
+  const track = discoverLiveTracks(ROOT_DIR).find(t => t.id === 'scrum-261223-multispeaker');
+  class MockLiveSocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; queueMicrotask(() => this.emit('open')); }
+    send(raw) {
+      if (typeof raw !== 'string') return;
+      const msg = JSON.parse(raw);
+      if (msg.setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      if (msg.realtimeInput?.audioStreamEnd) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({
+          serverContent: { inputTranscription: { text: '예시가 적혀져 있어 가지고', finished: true } },
+        })));
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const combined = await evaluateLiveTrack({
+    track,
+    key: 'mock-key',
+    target: 'en',
+    liveMode: 'both',
+    noiseMode: 'far-field',
+    runThroughWorklet: true,
+    useJudge: false,
+    pace: Infinity,
+    waitAfterStopMs: 80,
+    WebSocketImpl: MockLiveSocket,
+    fetchImpl: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const sys = body.systemInstruction?.parts?.[0]?.text || '';
+      if (body.contents?.[0]?.parts?.some(p => p.inlineData)) {
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ segments: [
+          { start: '00:01.6', end: '00:03.9', speaker: 0, language: 'ko', text: '예시가 적혀져 있어 가지고' },
+          { start: '00:04.7', end: '00:07.0', speaker: 1, language: 'ko', text: '지금 프로젝트를 진행하면서' },
+          { start: '00:07.8', end: '00:10.0', speaker: 2, language: 'ko', text: '어 저는 솔직히 말씀드리면' },
+        ] }) }] } }] }));
+      }
+      if (/interpreter/i.test(sys)) {
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ translations: [
+          { id: 'seg-off-1', translation: 'Because an example is written down.' },
+          { id: 'seg-off-2', translation: 'While working on the current project.' },
+          { id: 'seg-off-3', translation: 'Um, to be honest with you.' },
+        ] }) }] } }] }));
+      }
+      if (/summariz/i.test(sys)) {
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ title: 'S', overview: 'Example project honest.', sections: [], keyPoints: ['example'], actionItems: [], openQuestions: [] }) }] } }] }));
+      }
+      return new Response('data: {"candidates":[{"content":{"parts":[{"text":"Because an example is written down."}]},"finishReason":"STOP"}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  });
+
+  assert.equal(combined.streamDetail.usedWorklet, true);
+  assert.ok(combined.offlineSttScore >= 90, `expected offlineSttScore >= 90, got ${combined.offlineSttScore}`);
+  assert.ok(combined.liveSttScore !== null && combined.liveSttScore < combined.offlineSttScore);
+  assert.ok(combined.isolatedTranslationScore !== null && combined.isolatedTranslationScore > 0);
+
+  const mockReport = {
+    target: 'desktop',
+    mode: 'live',
+    generatedAt: new Date().toISOString(),
+    durationMs: 100,
+    passed: true,
+    live: {
+      liveMode: 'both',
+      overallScore: combined.trackScore,
+      sttOfflineScore: combined.offlineSttScore,
+      sttLiveScore: combined.liveSttScore,
+      translationE2eScore: combined.translationScore,
+      translationIsolatedScore: combined.isolatedTranslationScore,
+      avgRecall: combined.contentRecall,
+      avgDeletionRate: combined.deletionRate,
+      avgCer: combined.cer,
+      avgPurity: combined.purityScore,
+      avgRtf: combined.rtf,
+      dimensions: [{ id: 'stt_offline_completeness', name: 'Offline STT Completeness', score: combined.offlineSttScore, summary: 'ok' }],
+      tracks: [combined],
+    },
+  };
+  assert.match(formatConsoleTable(mockReport), /OffSTT:/);
+  assert.match(formatMarkdownReport(mockReport), /\| Track \| Off STT \| Live STT \| Recall \|/);
 });

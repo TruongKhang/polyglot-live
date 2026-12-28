@@ -1,0 +1,22 @@
+[
+  {
+    "id": "example-meeting-01",
+    "title": "Example bilingual team standup (copy to local-tracks.json; gitignored)",
+    "wavPath": "C:/path/to/your/recording.wav",
+    "source": "ko",
+    "durationSec": 180,
+    "expectedSpeakers": 2,
+    "noiseIntroSec": 0,
+    "groundTruth": "네, 오늘 스크럼 회의를 시작하겠습니다. Yes, we will keep the withdraw flag in the database.",
+    "referenceTranslation": "Okay, let's start today's scrum meeting. Yes, we will keep the withdraw flag in the database.",
+    "keyTerms": ["scrum", "withdraw", "database"],
+    "keyFacts": [
+      "The team opens the scrum meeting.",
+      "The team decides to keep a withdraw flag in the database."
+    ],
+    "turns": [
+      { "start": 1.0, "end": 4.0, "speaker": "Host", "text": "네, 오늘 스크럼 회의를 시작하겠습니다." },
+      { "start": 5.0, "end": 10.0, "speaker": "Speaker2", "text": "Yes, we will keep the withdraw flag in the database." }
+    ]
+  }
+]

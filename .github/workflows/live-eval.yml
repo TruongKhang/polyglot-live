@@ -1,0 +1,97 @@
+name: Live STT & Translation Eval (Optional)
+
+on:
+  workflow_dispatch:
+    inputs:
+      live_mode:
+        description: 'Live eval mode (offline, stream, or both)'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - offline
+          - stream
+      noise_mode:
+        description: 'Worklet DSP noise mode for streaming eval'
+        required: false
+        default: 'far-field'
+        type: choice
+        options:
+          - far-field
+          - voice-focus
+          - raw-dialogue
+      min_stt_score:
+        description: 'Optional minimum STT completeness score (0 disables threshold)'
+        required: false
+        default: '0'
+        type: string
+      min_translation_score:
+        description: 'Optional minimum Translation score (0 disables threshold)'
+        required: false
+        default: '0'
+        type: string
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  live-eval:
+    name: Live STT & Translation Completeness Eval
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Desktop runtime dependencies (ws)
+        run: npm --prefix apps/desktop install --omit=dev --no-audit --no-fund --no-package-lock
+
+      - name: Check GEMINI_API_KEY secret
+        id: key_check
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GEMINI_API_KEY secret is not configured. Add it in Repo Settings -> Secrets and variables -> Actions to enable live STT & translation evals."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run live STT & translation completeness eval
+        if: steps.key_check.outputs.configured == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          node apps/desktop/eval/run-eval.cjs \
+            --live \
+            --live-mode "${{ inputs.live_mode || 'both' }}" \
+            --with-worklet \
+            --noise-mode "${{ inputs.noise_mode || 'far-field' }}" \
+            --live-min-stt "${{ inputs.min_stt_score || '0' }}" \
+            --live-min-trans "${{ inputs.min_translation_score || '0' }}"
+
+      - name: Publish live eval summary
+        if: always() && steps.key_check.outputs.configured == 'true'
+        run: |
+          if [ -f apps/desktop/eval/latest-report.md ]; then
+            cat apps/desktop/eval/latest-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload live eval report artifacts
+        if: always() && steps.key_check.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyglot-live-eval-report
+          path: |
+            apps/desktop/eval/latest-report.md
+            apps/desktop/eval/latest-report.json
+          if-no-files-found: warn

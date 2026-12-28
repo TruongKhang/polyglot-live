@@ -36,6 +36,254 @@ export function computeCer(hypothesis, reference) {
   return Number((levenshtein(h, r) / r.length).toFixed(4));
 }
 
+export function computeAlignmentStats(hypothesis, reference) {
+  const h = normForCer(hypothesis);
+  const r = normForCer(reference);
+  const refLen = r.length;
+  const hypLen = h.length;
+  if (refLen === 0) {
+    return {
+      refLen: 0,
+      hypLen,
+      matches: 0,
+      substitutions: 0,
+      deletions: 0,
+      insertions: hypLen,
+      cer: 0,
+      deletionRate: 0,
+      insertionRate: 0,
+      recall: 100,
+    };
+  }
+  if (hypLen === 0) {
+    return {
+      refLen,
+      hypLen: 0,
+      matches: 0,
+      substitutions: 0,
+      deletions: refLen,
+      insertions: 0,
+      cer: 1,
+      deletionRate: 1,
+      insertionRate: 0,
+      recall: 0,
+    };
+  }
+
+  let matches = 0;
+  let substitutions = 0;
+  let deletions = 0;
+  let insertions = 0;
+
+  if (hypLen * refLen <= 2_500_000) {
+    const stride = refLen + 1;
+    const ops = new Uint8Array((hypLen + 1) * stride);
+    let prev = new Uint32Array(stride);
+    let curr = new Uint32Array(stride);
+    for (let j = 1; j <= refLen; j++) {
+      prev[j] = j;
+      ops[j] = 2; // deletion from reference
+    }
+    for (let i = 1; i <= hypLen; i++) {
+      curr[0] = i;
+      ops[i * stride] = 3; // insertion in hypothesis
+      const ca = h.charCodeAt(i - 1);
+      for (let j = 1; j <= refLen; j++) {
+        const subCost = ca === r.charCodeAt(j - 1) ? 0 : 1;
+        const diag = prev[j - 1] + subCost;
+        const del = prev[j] + 1;
+        const ins = curr[j - 1] + 1;
+        const refDel = ins; // advance j (reference)
+        const hypIns = del; // advance i (hypothesis)
+        if (diag <= refDel && diag <= hypIns) {
+          curr[j] = diag;
+          ops[i * stride + j] = subCost === 0 ? 0 : 1;
+        } else if (refDel <= hypIns) {
+          curr[j] = refDel;
+          ops[i * stride + j] = 2;
+        } else {
+          curr[j] = hypIns;
+          ops[i * stride + j] = 3;
+        }
+      }
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
+    }
+    let i = hypLen;
+    let j = refLen;
+    while (i > 0 || j > 0) {
+      const op = ops[i * stride + j];
+      if (op === 0) { matches++; i--; j--; }
+      else if (op === 1) { substitutions++; i--; j--; }
+      else if (op === 2) { deletions++; j--; }
+      else { insertions++; i--; }
+    }
+  } else {
+    // Bounded-memory fallback for ultra-long transcripts.
+    const refCounts = new Map();
+    for (let j = 0; j < refLen; j++) refCounts.set(r[j], (refCounts.get(r[j]) || 0) + 1);
+    const hypCounts = new Map();
+    for (let i = 0; i < hypLen; i++) hypCounts.set(h[i], (hypCounts.get(h[i]) || 0) + 1);
+    for (const [ch, rc] of refCounts.entries()) {
+      matches += Math.min(rc, hypCounts.get(ch) || 0);
+    }
+    deletions = Math.max(0, refLen - matches);
+    insertions = Math.max(0, hypLen - matches);
+  }
+
+  const cer = Number(((substitutions + deletions + insertions) / refLen).toFixed(4));
+  const deletionRate = Number((deletions / refLen).toFixed(4));
+  const insertionRate = Number((insertions / refLen).toFixed(4));
+  const recall = Number(((matches / refLen) * 100).toFixed(2));
+  return { refLen, hypLen, matches, substitutions, deletions, insertions, cer, deletionRate, insertionRate, recall };
+}
+
+export function computeTurnCoverage(predictedSegments, referenceTurns, options = {}) {
+  const segs = Array.isArray(predictedSegments) ? predictedSegments : [];
+  const turns = (Array.isArray(referenceTurns) ? referenceTurns : []).filter(t => String(t?.text || '').trim().length > 0);
+  const toleranceSec = Number.isFinite(options.toleranceSec) ? options.toleranceSec : 2.5;
+
+  const translatedCount = segs.filter(s => String(s?.translation || '').trim().length > 0 && s?.done !== false).length;
+  const translatedSegmentPct = segs.length > 0 ? Number(((translatedCount / segs.length) * 100).toFixed(2)) : 0;
+
+  if (turns.length === 0) {
+    return { coveredTurns: 0, totalTurns: 0, turnCoveragePct: 100, translatedSegmentPct, missedTurns: [] };
+  }
+
+  const hasTimedSegs = segs.some(s => (Number(s?.end) || 0) > (Number(s?.start) || 0));
+  const allPredText = segs.map(s => String(s?.text || '')).join(' ').trim();
+  const missedTurns = [];
+  let coveredTurns = 0;
+
+  for (let idx = 0; idx < turns.length; idx++) {
+    const turn = turns[idx];
+    const tStart = Number(turn.start) || 0;
+    const tEnd = Number(turn.end) || tStart;
+    let candidateText = allPredText;
+    if (hasTimedSegs && tEnd > tStart) {
+      const winStart = tStart - toleranceSec;
+      const winEnd = tEnd + toleranceSec;
+      candidateText = segs
+        .filter(s => {
+          const sStart = Number(s?.start) || 0;
+          const sEnd = Math.max(sStart, Number(s?.end) || sStart);
+          return sEnd >= winStart && sStart <= winEnd;
+        })
+        .map(s => String(s?.text || ''))
+        .join(' ')
+        .trim();
+    }
+    const align = computeAlignmentStats(candidateText, turn.text);
+    const biF1 = computeCharNgramF1(candidateText, turn.text, 2);
+    if (align.recall >= 35 || biF1 >= 35) {
+      coveredTurns++;
+    } else {
+      missedTurns.push({
+        index: idx,
+        start: tStart,
+        end: tEnd,
+        speaker: turn.speaker || 'SPK',
+        textSnippet: String(turn.text).trim().slice(0, 80),
+      });
+    }
+  }
+
+  const turnCoveragePct = Number(((coveredTurns / turns.length) * 100).toFixed(2));
+  return { coveredTurns, totalTurns: turns.length, turnCoveragePct, translatedSegmentPct, missedTurns };
+}
+
+export function computeSttCompletenessScore({ hypothesis = '', reference = '', segments = [], turns = [], source = 'ko' } = {}) {
+  const purity = computeForeignContaminationRate(hypothesis, source);
+  const turnCov = computeTurnCoverage(segments, turns);
+  if (!String(reference || '').trim()) {
+    const score = String(hypothesis || '').trim() ? purity.cleanScore : 0;
+    return {
+      score,
+      contentRecall: score,
+      turnCoverage: turnCov.turnCoveragePct,
+      verbatimAccuracy: score,
+      purityScore: purity.cleanScore,
+      cer: null,
+      deletionRate: null,
+      insertionRate: null,
+      coveredTurns: turnCov.coveredTurns,
+      totalTurns: turnCov.totalTurns,
+      missedTurns: turnCov.missedTurns,
+      capped: false,
+    };
+  }
+
+  const alignment = computeAlignmentStats(hypothesis, reference);
+  const contentRecall = alignment.recall;
+  const turnCoverage = turnCov.totalTurns > 0 ? turnCov.turnCoveragePct : contentRecall;
+  const verbatimAccuracy = scoreCer(alignment.cer);
+  const purityScore = purity.cleanScore;
+  const rawScore = 0.40 * contentRecall + 0.25 * turnCoverage + 0.25 * verbatimAccuracy + 0.10 * purityScore;
+
+  let score = rawScore;
+  let capped = false;
+  if (alignment.deletionRate > 0.25) {
+    const cap = (1 - Math.min(1, alignment.deletionRate)) * 100;
+    if (score > cap) {
+      score = cap;
+      capped = true;
+    }
+  }
+
+  return {
+    score: Number(score.toFixed(2)),
+    contentRecall,
+    turnCoverage,
+    verbatimAccuracy,
+    purityScore,
+    cer: alignment.cer,
+    deletionRate: alignment.deletionRate,
+    insertionRate: alignment.insertionRate,
+    coveredTurns: turnCov.coveredTurns,
+    totalTurns: turnCov.totalTurns,
+    missedTurns: turnCov.missedTurns,
+    capped,
+  };
+}
+
+export function computeCodeSwitchPreservation(segments, referenceTurns, target = 'en') {
+  if (target !== 'en') return 100;
+  const turns = (Array.isArray(referenceTurns) ? referenceTurns : []).filter(t => {
+    const text = String(t?.text || '').trim();
+    if (text.length < 12) return false;
+    const latin = (text.match(/[A-Za-z]/g) || []).length;
+    const allLetters = (text.match(/\p{L}/gu) || []).length;
+    return allLetters >= 8 && latin / allLetters >= 0.70;
+  });
+  if (turns.length === 0) return 100;
+  const segs = Array.isArray(segments) ? segments : [];
+  if (!segs.length) return 0;
+
+  let total = 0;
+  for (const turn of turns) {
+    const tStart = Number(turn.start) || 0;
+    const tEnd = Number(turn.end) || tStart;
+    let pool = segs
+      .filter(s => {
+        if (!(tEnd > tStart)) return true;
+        const sStart = Number(s?.start) || 0;
+        const sEnd = Math.max(sStart, Number(s?.end) || sStart);
+        return sEnd >= tStart - 2.5 && sStart <= tEnd + 2.5;
+      })
+      .map(s => `${s.text || ''} ${s.translation || ''}`)
+      .join(' ')
+      .trim();
+    if (!pool) {
+      pool = segs.map(s => `${s.text || ''} ${s.translation || ''}`).join(' ').trim();
+    }
+    const f1 = computeCharNgramF1(pool, turn.text, 4);
+    const align = computeAlignmentStats(pool, turn.text);
+    total += Math.max(f1, align.recall);
+  }
+  return Number((total / turns.length).toFixed(2));
+}
+
 export function scoreCer(cer) {
   const safe = Number.isFinite(cer) ? Math.max(0, cer) : 1;
   return Number((Math.max(0, Math.min(1, 1 - Math.min(1, safe))) * 100).toFixed(2));
@@ -577,19 +825,33 @@ export function formatConsoleTable(report, comparison = null) {
   }
 
   if (report.live) {
+    const liveSttStr = report.live.sttLiveScore != null ? report.live.sttLiveScore.toFixed(1) : '—';
+    const offSttStr = report.live.sttOfflineScore != null ? report.live.sttOfflineScore.toFixed(1) : '—';
+    const e2eTransStr = report.live.translationE2eScore != null ? report.live.translationE2eScore.toFixed(1) : '—';
+    const isoTransStr = report.live.translationIsolatedScore != null ? report.live.translationIsolatedScore.toFixed(1) : '—';
+    const recallStr = report.live.avgRecall != null ? `${report.live.avgRecall.toFixed(1)}%` : '—';
+    const delStr = report.live.avgDeletionRate != null ? `${(report.live.avgDeletionRate * 100).toFixed(1)}%` : '—';
     lines.push('');
-    lines.push(`PART 3 — LIVE REAL-AUDIO AI CAPABILITY (${report.live.liveMode || 'offline'}) — Score: ${report.live.overallScore.toFixed(1)} | Avg CER: ${(report.live.avgCer * 100).toFixed(1)}% | Purity: ${report.live.avgPurity.toFixed(1)}% | RTF: ${report.live.avgRtf}x`);
+    lines.push(`PART 3 — LIVE REAL-AUDIO AI CAPABILITY (${report.live.liveMode || 'offline'}) — Score: ${report.live.overallScore.toFixed(1)} | OffSTT: ${offSttStr} | LiveSTT: ${liveSttStr} | TransE2E: ${e2eTransStr} | TransIso: ${isoTransStr} | Recall: ${recallStr} | Del: ${delStr} | Avg CER: ${(report.live.avgCer * 100).toFixed(1)}% | RTF: ${report.live.avgRtf}x`);
     lines.push('-'.repeat(104));
     for (const dim of report.live.dimensions || []) {
       lines.push(`  ${dim.name.padEnd(28)} ${dim.score.toFixed(1).padStart(6)} / 100  (headroom ${(100 - dim.score).toFixed(1)})  ${dim.summary || ''}`);
     }
     lines.push('-'.repeat(104));
     for (const tr of report.live.tracks || []) {
-      const cerStr = tr.cer !== null && tr.cer !== undefined ? `${(tr.cer * 100).toFixed(1)}%` : 'n/a';
-      const liveCerStr = tr.liveCer !== null && tr.liveCer !== undefined ? `${(tr.liveCer * 100).toFixed(1)}%` : '—';
+      const offStt = tr.offlineSttScore != null ? tr.offlineSttScore.toFixed(1) : '—';
+      const liveStt = tr.liveSttScore != null ? tr.liveSttScore.toFixed(1) : '—';
+      const rec = tr.contentRecall != null ? `${tr.contentRecall.toFixed(0)}%` : '—';
+      const del = tr.deletionRate != null ? `${(tr.deletionRate * 100).toFixed(0)}%` : '—';
+      const turns = tr.totalTurns > 0 ? `${tr.coveredTurns ?? 0}/${tr.totalTurns}` : '—';
+      const tIso = tr.isolatedTranslationScore != null ? tr.isolatedTranslationScore.toFixed(0) : '—';
       lines.push(
-        `  ${tr.id.padEnd(26)} score=${tr.trackScore.toFixed(1).padStart(5)}  offCER=${cerStr.padStart(6)}  liveCER=${liveCerStr.padStart(6)}  trans=${(tr.translationScore ?? 0).toFixed(0).padStart(3)}  sum=${(tr.summaryScore ?? 0).toFixed(0).padStart(3)}  RTF=${tr.rtf}x`,
+        `  ${tr.id.padEnd(24)} offSTT=${offStt.padStart(5)}  liveSTT=${liveStt.padStart(5)}  rec=${rec.padStart(4)}  del=${del.padStart(4)}  turns=${turns.padStart(5)}  transE2E=${(tr.translationScore ?? 0).toFixed(0).padStart(3)}  transIso=${tIso.padStart(3)}  sum=${(tr.summaryScore ?? 0).toFixed(0).padStart(3)}  RTF=${tr.rtf}x`,
       );
+      if (Array.isArray(tr.missedTurns) && tr.missedTurns.length > 0) {
+        const preview = tr.missedTurns.slice(0, 5).map(m => `${m.start.toFixed(1)}s (${m.speaker}: "${m.textSnippet}")`).join('; ');
+        lines.push(`    Missed turns (${tr.missedTurns.length}): ${preview}`);
+      }
     }
   }
 
@@ -641,12 +903,31 @@ export function formatMarkdownReport(report, comparison = null) {
   if (report.live) {
     lines.push('', `## Part 3 — Live Real-Audio AI Capability (\`${report.live.liveMode || 'offline'}\`)`, '');
     lines.push(`- **Live Capability Score:** **${report.live.overallScore.toFixed(2)} / 100**`);
+    const parts = [];
+    if (report.live.sttOfflineScore != null) parts.push(`**Offline STT:** ${report.live.sttOfflineScore.toFixed(1)}`);
+    if (report.live.sttLiveScore != null) parts.push(`**Live STT:** ${report.live.sttLiveScore.toFixed(1)}`);
+    if (report.live.translationE2eScore != null) parts.push(`**Trans (E2E):** ${report.live.translationE2eScore.toFixed(1)}`);
+    if (report.live.translationIsolatedScore != null) parts.push(`**Trans (Isolated):** ${report.live.translationIsolatedScore.toFixed(1)}`);
+    if (report.live.avgRecall != null) parts.push(`**Avg Recall:** ${report.live.avgRecall.toFixed(1)}%`);
+    if (report.live.avgDeletionRate != null) parts.push(`**Avg Del:** ${(report.live.avgDeletionRate * 100).toFixed(1)}%`);
+    if (parts.length) lines.push(`- ${parts.join(' | ')}`);
     lines.push(`- **Avg CER:** ${(report.live.avgCer * 100).toFixed(2)}% | **Avg Purity:** ${report.live.avgPurity.toFixed(2)}% | **Avg RTF:** ${report.live.avgRtf}x`);
-    lines.push('', '| Track | Score | Off CER | Live CER | Purity | Diar F1 | TS MAE | Trans | Summary | RTF |', '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    lines.push('', '| Track | Off STT | Live STT | Recall | Del% | Turns | Trans E2E | Trans Iso | Summary | RTF |', '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
     for (const tr of report.live.tracks || []) {
-      const cerStr = tr.cer !== null && tr.cer !== undefined ? `${(tr.cer * 100).toFixed(1)}%` : 'n/a';
-      const liveCerStr = tr.liveCer !== null && tr.liveCer !== undefined ? `${(tr.liveCer * 100).toFixed(1)}%` : '—';
-      lines.push(`| ${tr.id} | ${tr.trackScore.toFixed(1)} | ${cerStr} | ${liveCerStr} | ${tr.purityScore.toFixed(1)} | ${(tr.diarizationScore ?? 0).toFixed(0)} | ${tr.timestampMaeSec ?? 0}s | ${(tr.translationScore ?? 0).toFixed(0)} | ${(tr.summaryScore ?? 0).toFixed(0)} | ${tr.rtf}x |`);
+      const offStt = tr.offlineSttScore != null ? tr.offlineSttScore.toFixed(1) : '—';
+      const liveStt = tr.liveSttScore != null ? tr.liveSttScore.toFixed(1) : '—';
+      const rec = tr.contentRecall != null ? `${tr.contentRecall.toFixed(1)}%` : '—';
+      const del = tr.deletionRate != null ? `${(tr.deletionRate * 100).toFixed(1)}%` : '—';
+      const turns = tr.totalTurns > 0 ? `${tr.coveredTurns ?? 0}/${tr.totalTurns}` : '—';
+      const tIso = tr.isolatedTranslationScore != null ? tr.isolatedTranslationScore.toFixed(1) : '—';
+      lines.push(`| ${tr.id} | ${offStt} | ${liveStt} | ${rec} | ${del} | ${turns} | ${(tr.translationScore ?? 0).toFixed(1)} | ${tIso} | ${(tr.summaryScore ?? 0).toFixed(1)} | ${tr.rtf}x |`);
+    }
+    const tracksWithMisses = (report.live.tracks || []).filter(tr => Array.isArray(tr.missedTurns) && tr.missedTurns.length > 0);
+    if (tracksWithMisses.length) {
+      lines.push('', '### Missed Turns', '');
+      for (const tr of tracksWithMisses) {
+        lines.push(`- **${tr.id} (${tr.missedTurns.length} missed):** ${tr.missedTurns.slice(0, 8).map(m => `\`${m.start.toFixed(1)}s\` ${m.speaker}: "${m.textSnippet}"`).join('; ')}`);
+      }
     }
   }
 
