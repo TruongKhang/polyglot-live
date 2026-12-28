@@ -788,8 +788,22 @@ function refineTranslation(event) {
   row.element.classList.add('refine-flash');
 }
 
+function removeSegment(id) {
+  const row = rows.get(id);
+  if (!row) return;
+  pendingTranslationIds.delete(id);
+  row.element.remove();
+  rows.delete(id);
+  if (rows.size === 0) {
+    $('empty-state').hidden = false;
+    $('empty-state').style.display = '';
+  }
+  updateStats();
+}
+
 api.onEvent(event => {
   if (event.type === 'segment') upsertSegment(event.segment);
+  else if (event.type === 'segment-remove') removeSegment(event.id);
   else if (event.type === 'translation') updateTranslation(event);
   else if (event.type === 'translation-refine') refineTranslation(event);
   else if (event.type === 'translation-error') {
@@ -954,7 +968,7 @@ async function startListening() {
     worklet.port.onmessage = event => {
       if (event.data.flushed) flushResolve?.();
       if ((!recording && !stopping) || paused) return;
-      if (event.data.audio) api.audio(event.data.audio);
+      if (event.data.audio) api.audio(event.data.audio, event.data.rawAudio || null);
       if (!event.data.audio) return;
       const level = Math.min(1, event.data.level * 7);
       [...$('level-meter').children].forEach((bar, i) => {

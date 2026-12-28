@@ -533,8 +533,18 @@ class SpeechSession {
     if (!orphan || this.closed) return;
     const norm = normalizeForDedupe(orphan.text);
     const hasPunct = /[.?!。？！…]["'”’)\]]*$/.test(orphan.text);
-    if (!hasPunct && weightedTextLen(norm) <= 4) return;
-    if (force && !norm) return;
+    if (!hasPunct && weightedTextLen(norm) <= 4) {
+      if (orphan.hadInterim && orphan.interimId) {
+        this.emit({ type: 'segment-remove', id: orphan.interimId });
+      }
+      return;
+    }
+    if (force && !norm) {
+      if (orphan.hadInterim && orphan.interimId) {
+        this.emit({ type: 'segment-remove', id: orphan.interimId });
+      }
+      return;
+    }
     this.commitClause(orphan.text, orphan.start, orphan.end, { ...orphan.options, bypassOrphan: true });
   }
 
@@ -674,11 +684,17 @@ class SpeechSession {
         && weightedTextLen(text) < 8
       ) {
         this.queue.cancel(clauseId);
+        const hadInterim = this.pending?.id === clauseId;
         this.clearActiveLiveTail(clauseId);
+        if (hadInterim) {
+          this.emit({ type: 'segment-remove', id: clauseId });
+        }
         this.pendingOrphan = {
           text,
           start: safeStart,
           end: safeEnd,
+          interimId: clauseId,
+          hadInterim,
           options: { speaker, target, language, unconfirmed, contextSnapshot },
         };
         this.pendingOrphanTimer = setTimeout(() => this.flushPendingOrphan(false), this.orphanFlushMs);

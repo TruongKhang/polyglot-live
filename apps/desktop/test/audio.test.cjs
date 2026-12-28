@@ -731,3 +731,45 @@ test('far-field Gate 6: soft-limits sudden close-speaker burst and preserves har
   assert.ok(tonePeak < 32600, `expected harmonic tone peak < 32600, got ${tonePeak}`);
   assert.ok(corr >= 0.85, `expected harmonic waveform cross-correlation >= 0.85, got ${corr.toFixed(4)}`);
 });
+
+test('far-field un-latches steady broadband room noise step-up without pumping to saturation', () => {
+  const sr = 16000;
+  const totalSec = 8;
+  const input = new Float32Array(sr * totalSec);
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+  for (let i = 0; i < input.length; i++) {
+    // 0..2s quiet floor (-58 dB), 2..8s steady elevated room/fan noise (~-32 dB).
+    const amp = i < 2 * sr ? 0.0022 : 0.044;
+    input[i] = nextRand() * amp;
+  }
+  const { pcm } = runWorkletOnFloat32('far-field', input, sr);
+  const tailRms = int16SliceRms(pcm, 6.2, 7.9, sr);
+  assert.ok(tailRms < 0.04, `expected far-field to un-latch steady broadband room noise (<0.04 RMS), got ${tailRms.toFixed(4)}`);
+});
+
+test('worklet emits parallel un-boosted rawAudio tap in far-field and voice-focus modes', () => {
+  for (const mode of ['far-field', 'voice-focus']) {
+    const { Processor, output } = loadWorkletProcessor(16000);
+    const capture = new Processor();
+    capture.port.onmessage({ data: { type: 'config', noiseMode: mode } });
+    const frame = new Float32Array(2048);
+    for (let i = 0; i < frame.length; i++) {
+      frame[i] = 0.02 * Math.sin((2 * Math.PI * 600 * i) / 16000);
+    }
+    capture.process([[frame]]);
+    capture.port.onmessage({ data: 'flush' });
+    const packets = output.filter(p => p.audio);
+    assert.ok(packets.length >= 1, `expected packets for ${mode}`);
+    for (const pkt of packets) {
+      assert.ok(pkt.rawAudio instanceof ArrayBuffer, `expected rawAudio buffer in ${mode}`);
+      assert.equal(pkt.rawAudio.byteLength, pkt.audio.byteLength);
+    }
+    const rawInt16 = new Int16Array(packets[0].rawAudio);
+    const rawRms = rmsOfInt16(rawInt16);
+    assert.ok(rawRms > 0.01 && rawRms < 0.02, `expected rawAudio RMS near input ~0.014 in ${mode}, got ${rawRms.toFixed(4)}`);
+  }
+});

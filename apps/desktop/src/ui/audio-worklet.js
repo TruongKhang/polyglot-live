@@ -117,6 +117,7 @@ function softLimit(x) {
 class PcmGateCore {
   constructor(options = {}) {
     this.buffer = new Int16Array(1024);
+    this.rawBuffer = new Int16Array(1024);
     this.index = 0;
     this.noiseMode = options.noiseMode || 'passthrough';
     this.sr = typeof options.sampleRate === 'number' && options.sampleRate > 0 ? options.sampleRate : 16000;
@@ -144,6 +145,9 @@ class PcmGateCore {
     if (this.index) {
       const tail = this.buffer.slice(0, this.index);
       const msg = { audio: tail.buffer, level: 0, flushed: true };
+      if (this.noiseMode === 'far-field' || this.noiseMode === 'voice-focus') {
+        msg.rawAudio = this.rawBuffer.slice(0, this.index).buffer;
+      }
       this.index = 0;
       this.emitPacket(msg);
       return msg;
@@ -221,6 +225,13 @@ class PcmGateCore {
     this.ffWindowSamples = Math.round(0.5 * sr);
     this.ffWindowAccum = 0;
     this.ffWindowValues = [];
+    this.ffMinWindowSamples = Math.round(2.0 * sr);
+    this.ffMinWindowAccum = 0;
+    this.ffMinRmsValues = [];
+    this.ffMinFlatnessSum = 0;
+    this.ffMinFlatnessCount = 0;
+    this.ffBinMinPsd = new Float32Array(FFT_HALF + 1);
+    this.ffBinMinPsd.fill(Infinity);
     this.ffTargetRms = 0.14;
     this.ffMinGain = 0.5;
     this.ffMaxGain = 12.0;
@@ -256,6 +267,42 @@ class PcmGateCore {
     const voiceRatio = voiceRms / Math.max(rms, 1e-6);
 
     const active = this.ffHangRemaining > 0;
+    this.ffMinRmsValues.push(voiceRms);
+    this.ffMinFlatnessSum += this.ffLastFlatness;
+    this.ffMinFlatnessCount++;
+    this.ffMinWindowAccum += len;
+    if (this.ffMinWindowAccum >= this.ffMinWindowSamples) {
+      if (this.ffMinRmsValues.length >= 16) {
+        this.ffMinRmsValues.sort((a, b) => a - b);
+        const n = this.ffMinRmsValues.length;
+        const p10 = this.ffMinRmsValues[Math.floor((n - 1) * 0.10)];
+        const p90 = this.ffMinRmsValues[Math.floor((n - 1) * 0.90)];
+        const modRatio = p90 / Math.max(p10, 1e-6);
+        const avgFlat = this.ffMinFlatnessSum / Math.max(1, this.ffMinFlatnessCount);
+        if (p10 > this.ffVoiceNoiseFloor * 1.25 && modRatio < 2.8 && avgFlat >= 0.35) {
+          this.ffVoiceNoiseFloor = Math.max(
+            this.ffMinFloor,
+            Math.min(this.ffMaxFloor, this.ffVoiceNoiseFloor * 0.35 + p10 * 0.65),
+          );
+          for (let k = 0; k <= FFT_HALF; k++) {
+            const minP = this.ffBinMinPsd[k];
+            if (Number.isFinite(minP) && minP > this.noisePsd[k]) {
+              this.noisePsd[k] = Math.max(1e-7, this.noisePsd[k] * 0.35 + minP * 0.65);
+            }
+          }
+          if (modRatio < 2.0 && avgFlat >= 0.45) {
+            this.ffHangRemaining = 0;
+            this.ffSpeechStreak = 0;
+          }
+        }
+      }
+      this.ffMinWindowAccum = 0;
+      this.ffMinRmsValues.length = 0;
+      this.ffMinFlatnessSum = 0;
+      this.ffMinFlatnessCount = 0;
+      this.ffBinMinPsd.fill(Infinity);
+    }
+
     if (voiceRms > 0 && !active && this.ffLastBandSnr < 2.0 && crest < 5.0) {
       this.ffWindowValues.push(voiceRms);
     }
@@ -330,12 +377,14 @@ class PcmGateCore {
         if (safeGain < this.ffTargetOutGain) this.ffTargetOutGain = Math.max(this.ffMinGain, safeGain);
       }
       const outSample = softLimit(outSampleRaw * this.ffCurrentGain);
+      this.rawBuffer[this.index] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
       this.buffer[this.index++] = outSample < 0 ? Math.round(outSample * 32768) : Math.round(outSample * 32767);
       outEnergy += outSample * outSample;
 
       if (this.index === this.buffer.length) {
-        this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
+        this.emitPacket({ audio: this.buffer.buffer, rawAudio: this.rawBuffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
         this.buffer = new Int16Array(1024);
+        this.rawBuffer = new Int16Array(1024);
         this.index = 0;
       }
 
@@ -394,10 +443,13 @@ class PcmGateCore {
       } else {
         const nPrev = this.noisePsd[k];
         if (freezeNoiseOnSpeech) {
+          if (psd < this.ffBinMinPsd[k]) this.ffBinMinPsd[k] = psd;
           if (psd < nPrev) {
             this.noisePsd[k] = Math.max(1e-7, nPrev * 0.80 + psd * 0.20);
           } else if (!frameIsSpeech && psd < nPrev * 4.0) {
             this.noisePsd[k] = Math.max(1e-7, nPrev * 0.96 + psd * 0.04);
+          } else if (!frameIsSpeech && psd >= nPrev * 4.0 && this.ffLastFlatness >= 0.58) {
+            this.noisePsd[k] = Math.max(1e-7, nPrev * 0.985 + psd * 0.015);
           }
         } else if (psd < nPrev) {
           this.noisePsd[k] = Math.max(1e-7, nPrev * 0.85 + psd * 0.15);
@@ -532,12 +584,14 @@ class PcmGateCore {
       const alpha = this.targetGain > this.currentGain ? this.attackAlpha : this.releaseAlpha;
       this.currentGain += (this.targetGain - this.currentGain) * alpha;
       const outSample = Math.max(-1, Math.min(1, outSampleRaw * this.currentGain));
+      this.rawBuffer[this.index] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
       this.buffer[this.index++] = outSample < 0 ? outSample * 32768 : outSample * 32767;
       outEnergy += outSample * outSample;
 
       if (this.index === this.buffer.length) {
-        this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
+        this.emitPacket({ audio: this.buffer.buffer, rawAudio: this.rawBuffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
         this.buffer = new Int16Array(1024);
+        this.rawBuffer = new Int16Array(1024);
         this.index = 0;
       }
 
@@ -588,7 +642,8 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
         sampleRate: sr,
         noiseMode: 'passthrough',
         onPacket: msg => {
-          if (msg.audio) this.port.postMessage(msg, [msg.audio]);
+          if (msg.audio && msg.rawAudio) this.port.postMessage(msg, [msg.audio, msg.rawAudio]);
+          else if (msg.audio) this.port.postMessage(msg, [msg.audio]);
           else this.port.postMessage(msg);
         },
       });

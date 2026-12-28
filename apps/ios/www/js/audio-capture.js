@@ -99,7 +99,7 @@ export class AudioCapture {
     return { ctx, resumePromise };
   }
 
-  emitPacket(audioBuffer, level = 0, flushed = false) {
+  emitPacket(audioBuffer, level = 0, flushed = false, rawAudioBuffer = null) {
     if (flushed) {
       this.flushResolve?.();
     }
@@ -108,12 +108,17 @@ export class AudioCapture {
 
     if (audioBuffer && audioBuffer.byteLength > 0) {
       let payload = audioBuffer;
+      let rawPayload = rawAudioBuffer;
       if (this.resampler) {
         const resampled = this.resampler.process(audioBuffer);
         if (!resampled.length) return;
         payload = resampled.buffer;
+        if (rawAudioBuffer && rawAudioBuffer.byteLength > 0 && this.rawResampler) {
+          const rawResampled = this.rawResampler.process(rawAudioBuffer);
+          rawPayload = rawResampled.length ? rawResampled.buffer : null;
+        }
       }
-      this.onAudio(payload);
+      this.onAudio(payload, rawPayload);
       if (typeof level === 'number') {
         this.onLevel(level);
       }
@@ -187,9 +192,11 @@ export class AudioCapture {
       if (isSupportedSampleRate(hwRate)) {
         this.targetSampleRate = hwRate;
         this.resampler = null;
+        this.rawResampler = null;
       } else {
         this.targetSampleRate = 16000;
         this.resampler = new PcmResampler(hwRate, 16000);
+        this.rawResampler = new PcmResampler(hwRate, 16000);
       }
 
       if (typeof onBeforeStart === 'function') {
@@ -216,7 +223,7 @@ export class AudioCapture {
           workletNode.port.postMessage({ type: 'config', noiseMode: this.noiseMode });
           workletNode.port.onmessage = event => {
             const data = event.data || {};
-            this.emitPacket(data.audio, data.level, Boolean(data.flushed));
+            this.emitPacket(data.audio, data.level, Boolean(data.flushed), data.rawAudio || null);
           };
           inputNode.connect(workletNode);
           workletNode.connect(this.mute);
@@ -252,7 +259,7 @@ export class AudioCapture {
       sampleRate: ctx.sampleRate || 16000,
       noiseMode: this.noiseMode,
       onPacket: packet => {
-        this.emitPacket(packet.audio, packet.level, Boolean(packet.flushed));
+        this.emitPacket(packet.audio, packet.level, Boolean(packet.flushed), packet.rawAudio || null);
       },
     });
     if (typeof core.setNoiseMode === 'function') {
@@ -351,5 +358,6 @@ export class AudioCapture {
     this.gateCore = null;
     this.mute = null;
     this.resampler = null;
+    this.rawResampler = null;
   }
 }

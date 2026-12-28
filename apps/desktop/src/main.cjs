@@ -539,10 +539,10 @@ function registerIPC() {
     return true;
   });
 
-  ipcMain.on('speech:audio', (event, data) => {
+  ipcMain.on('speech:audio', (event, data, rawData) => {
     try {
       trusted(event);
-      if (speech && !speech.closed && !speech.paused) sessionRecorder?.append(data);
+      if (speech && !speech.closed && !speech.paused) sessionRecorder?.append(rawData || data);
       speech?.audio(data);
     } catch { /* Reject untrusted frames. */ }
   });
