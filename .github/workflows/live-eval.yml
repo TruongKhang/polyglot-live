@@ -31,6 +31,11 @@ on:
         required: false
         default: '0'
         type: string
+      model:
+        description: 'Optional Gemini model override for offline/summary/judge (empty = auto with health fallback)'
+        required: false
+        default: ''
+        type: string
   schedule:
     - cron: '0 3 * * 1'
 
@@ -41,6 +46,7 @@ jobs:
   live-eval:
     name: Live STT & Translation Completeness Eval
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -71,13 +77,19 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
+          EXTRA_ARGS=()
+          if [ -n "${{ inputs.model }}" ]; then
+            EXTRA_ARGS+=(--live-model "${{ inputs.model }}")
+          fi
           node apps/desktop/eval/run-eval.cjs \
+            --fast \
             --live \
             --live-mode "${{ inputs.live_mode || 'both' }}" \
             --with-worklet \
             --noise-mode "${{ inputs.noise_mode || 'far-field' }}" \
             --live-min-stt "${{ inputs.min_stt_score || '0' }}" \
-            --live-min-trans "${{ inputs.min_translation_score || '0' }}"
+            --live-min-trans "${{ inputs.min_translation_score || '0' }}" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Publish live eval summary
         if: always() && steps.key_check.outputs.configured == 'true'

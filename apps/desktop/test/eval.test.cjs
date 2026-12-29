@@ -32,9 +32,11 @@ const {
   evaluateLiveStreamTrack,
   evaluateOfflineTrack,
   evaluateTranslationQuality,
+  evaluateIsolatedTranslation,
   evaluateSummaryQuality,
   evaluateLiveTrack,
 } = require('../eval/live-eval.cjs');
+const { ModelHealthTracker } = require('../src/core.cjs');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
@@ -576,4 +578,59 @@ test('STT and translation completeness scorers penalize drops, detect missed tur
   };
   assert.match(formatConsoleTable(mockReport), /OffSTT:/);
   assert.match(formatMarkdownReport(mockReport), /\| Track \| Off STT \| Live STT \| Recall \|/);
+});
+
+test('live-eval translation judge and isolated translation fall back cleanly on model timeouts', async () => {
+  const track = discoverLiveTracks(ROOT_DIR).find(t => t.id === 'scrum-261223-multispeaker');
+  const health = new ModelHealthTracker({ cooldownMs: 60000, timeoutCooldownMs: 300000 });
+  const judgeModels = [];
+  const transRes = await evaluateTranslationQuality({
+    segments: [
+      { id: 's1', text: '예시가 적혀져 있어 가지고', translation: 'Because an example is written down.', done: true },
+    ],
+    track,
+    source: 'ko',
+    target: 'en',
+    key: 'mock-key',
+    model: 'gemini-3.8-flash',
+    modelHealth: health,
+    useJudge: true,
+    fetchImpl: async url => {
+      const m = /models\/([^:]+):generateContent/.exec(String(url));
+      const modelName = decodeURIComponent(m?.[1] || '');
+      judgeModels.push(modelName);
+      if (modelName === 'gemini-3.8-flash') throw new DOMException('timeout', 'TimeoutError');
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ adequacy: 9, fluency: 9, terminology: 8, noHallucination: 10, note: 'fallback ok' }) }] } }],
+      }));
+    },
+  });
+  assert.deepEqual(judgeModels, ['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+  assert.equal(transRes.judgeScore, 90);
+
+  const isoHealth = new ModelHealthTracker({ cooldownMs: 60000, timeoutCooldownMs: 300000 });
+  let turn1Attempts = 0;
+  const isoRes = await evaluateIsolatedTranslation({
+    track,
+    source: 'ko',
+    target: 'en',
+    key: 'mock-key',
+    model: 'gemini-3.5-flash-lite',
+    modelHealth: isoHealth,
+    useJudge: false,
+    fetchImpl: async url => {
+      const m = /models\/([^:]+):streamGenerateContent/.exec(String(url));
+      const modelName = decodeURIComponent(m?.[1] || '');
+      if (turn1Attempts === 0 && modelName === 'gemini-3.5-flash-lite') {
+        turn1Attempts++;
+        throw new DOMException('transient timeout', 'TimeoutError');
+      }
+      return new Response('data: {"candidates":[{"content":{"parts":[{"text":"Translated turn."}]},"finishReason":"STOP"}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  });
+  assert.equal(isoRes.skipped, false);
+  assert.equal(isoRes.segmentCoverage, 100);
 });

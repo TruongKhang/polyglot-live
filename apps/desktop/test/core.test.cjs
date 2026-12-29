@@ -2809,3 +2809,90 @@ test('commitClause emits segment-remove when buffering a short fragment that had
     speech.dispose();
   }
 });
+
+test('ModelHealthTracker.orderModels deprioritizes timed-out models and shares cooldown across offline and summary', async () => {
+  const tracker = new ModelHealthTracker({ cooldownMs: 45000, timeoutCooldownMs: 300000 });
+  const t0 = 100000;
+  tracker.markFailure('gemini-3.8-flash', Object.assign(new Error('timeout'), { name: 'TimeoutError' }), t0);
+  tracker.markFailure('gemini-4-hydrogen', { status: 404, modelUnavailable: true }, t0);
+  assert.deepEqual(
+    tracker.orderModels(['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'], t0 + 60000),
+    ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-4-hydrogen'],
+  );
+
+  // Offline Stage 1 times out on gemini-3.8-flash -> succeeds on gemini-3.5-flash-lite.
+  // Stage 2 batch misses seg-off-1 -> per-segment fallback MUST use gemini-3.5-flash-lite (NOT gemini-3.8-flash).
+  // Subsequent summarizeConversation sharing modelHealth MUST start immediately on gemini-3.5-flash-lite.
+  const sharedHealth = new ModelHealthTracker({ cooldownMs: 45000, timeoutCooldownMs: 300000 });
+  const callLog = [];
+  const chunkA = { bytes: encodeWav(Buffer.alloc(3200), 16000, 1), startSec: 0, durationSec: 10, mimeType: 'audio/wav' };
+  const offlineRes = await transcribeAudioOffline({
+    chunks: [chunkA],
+    source: 'ko',
+    target: 'en',
+    model: 'gemini-3.8-flash',
+    fallbackModels: ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'],
+    modelHealth: sharedHealth,
+    key: 'gem-key',
+    retryDelayMs: 5,
+    fetchImpl: async (url, opts) => {
+      const m = /models\/([^:]+):(?:streamGenerateContent|generateContent)/.exec(String(url));
+      const modelName = decodeURIComponent(m?.[1] || '');
+      const isStream = String(url).includes(':streamGenerateContent');
+      const body = JSON.parse(opts.body);
+      const isStage1 = Boolean(body.contents?.[0]?.parts?.some(p => p.inlineData));
+      callLog.push({ stage: isStream ? 'seg-fallback' : (isStage1 ? 'stage1' : 'stage2-batch'), model: modelName });
+      if (isStage1 && modelName === 'gemini-3.8-flash') {
+        throw new DOMException('timeout', 'TimeoutError');
+      }
+      if (isStage1) {
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ segments: [
+            { start: '00:01', end: '00:04', speaker: 0, language: 'ko', text: '안녕하세요.' },
+            { start: '00:05', end: '00:08', speaker: 1, language: 'ko', text: '반갑습니다.' },
+          ] }) }] } }],
+        }));
+      }
+      if (isStream) {
+        return fakeStream([{ candidates: [{ content: { parts: [{ text: 'Hello.' }] }, finishReason: 'STOP' }] }]);
+      }
+      // Return only seg-off-2 so seg-off-1 triggers per-segment fallback.
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ translations: [
+          { id: 'seg-off-2', translation: 'Nice to meet you.' },
+        ] }) }] } }],
+      }));
+    },
+  });
+
+  assert.equal(offlineRes.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(offlineRes.segments[0].translation, 'Hello.');
+  assert.equal(offlineRes.segments[1].translation, 'Nice to meet you.');
+  assert.deepEqual(callLog, [
+    { stage: 'stage1', model: 'gemini-3.8-flash' },
+    { stage: 'stage1', model: 'gemini-3.5-flash-lite' },
+    { stage: 'stage2-batch', model: 'gemini-3.5-flash-lite' },
+    { stage: 'seg-fallback', model: 'gemini-3.5-flash-lite' },
+  ]);
+
+  const sumModels = [];
+  const sumRes = await summarizeConversation({
+    segments: offlineRes.segments,
+    source: 'ko',
+    target: 'en',
+    level: 'standard',
+    model: 'gemini-3.8-flash',
+    fallbackModels: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+    modelHealth: sharedHealth,
+    key: 'gem-key',
+    fetchImpl: async url => {
+      const m = /models\/([^:]+):generateContent/.exec(String(url));
+      sumModels.push(decodeURIComponent(m?.[1] || ''));
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ title: 'Greeting', overview: 'Said hello.', sections: [], keyPoints: ['Hi'], actionItems: [], openQuestions: [] }) }] } }],
+      }));
+    },
+  });
+  assert.equal(sumRes.status, 'ready');
+  assert.deepEqual(sumModels, ['gemini-3.5-flash-lite']);
+});

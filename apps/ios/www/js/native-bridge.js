@@ -8,6 +8,7 @@ import {
   DEFAULT_POLISH_MODEL,
   GEMINI_LIVE_STT_MODEL,
   GEMINI_LIVE_TRANSLATE_MODEL,
+  ModelHealthTracker,
   translationModelForAttempt,
   normalizeSettings,
   exportTranscript,
@@ -352,6 +353,7 @@ export function createPolyglotBridge(options = {}) {
   let driveOAuthResult = null;
   let storageWarning = '';
   let speech = null;
+  const offlineModelHealth = new ModelHealthTracker({ cooldownMs: 60000, timeoutCooldownMs: 300000 });
   let sessionRecorder = null;
   let lastFinalizedAudio = null;
   const activeBlobUrls = new Set();
@@ -1386,6 +1388,7 @@ export function createPolyglotBridge(options = {}) {
         customVocabulary: settings.customVocabulary,
         model,
         fallbackModels,
+        modelHealth: offlineModelHealth,
         key: keys.gemini,
         fetchImpl,
         onProgress: progress => emit({ type: 'refine-progress', id, ...progress }),
@@ -1485,6 +1488,7 @@ export function createPolyglotBridge(options = {}) {
           customVocabulary: settings.customVocabulary,
           model,
           fallbackModels,
+          modelHealth: offlineModelHealth,
           key: keys.gemini,
           fetchImpl,
           onProgress: progress => emit({ type: 'refine-progress', id, ...progress }),
@@ -1548,6 +1552,7 @@ export function createPolyglotBridge(options = {}) {
           customVocabulary: settings.customVocabulary,
           model: settings.polishModel || settings.model || DEFAULT_POLISH_MODEL,
           fallbackModels: [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))],
+          modelHealth: offlineModelHealth,
           key: keys.gemini,
           fetchImpl,
         });
