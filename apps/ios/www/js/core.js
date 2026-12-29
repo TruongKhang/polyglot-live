@@ -34,14 +34,14 @@ const SUMMARY_LEVELS = {
     label: 'Standard',
     hint: 'Balanced overview & topic breakdown',
     maxOutputTokens: 4096,
-    timeoutMs: 60000,
+    timeoutMs: 45000,
   },
   detailed: {
     id: 'detailed',
     label: 'Detailed',
     hint: 'Comprehensive topic-by-topic deep dive',
     maxOutputTokens: 8192,
-    timeoutMs: 90000,
+    timeoutMs: 65000,
   },
 };
 
@@ -67,6 +67,9 @@ function translationModelForAttempt(primary = DEFAULT_GEMINI_MODEL, attempt = 0)
 class ModelHealthTracker {
   constructor(options = {}) {
     this.cooldownMs = Number.isFinite(options.cooldownMs) ? options.cooldownMs : 45000;
+    this.timeoutCooldownMs = Number.isFinite(options.timeoutCooldownMs)
+      ? options.timeoutCooldownMs
+      : Math.max(this.cooldownMs, 180000);
     this.cooldownUntil = new Map();
   }
 
@@ -85,7 +88,9 @@ class ModelHealthTracker {
       const prev = this.cooldownUntil.get(model) || 0;
       const waitMs = (error?.status === 429 || error?.rateLimited)
         ? Math.max(this.cooldownMs, Number(error?.retryAfterMs) || 0)
-        : this.cooldownMs;
+        : (error?.name === 'TimeoutError'
+          ? Math.max(this.cooldownMs, this.timeoutCooldownMs)
+          : this.cooldownMs);
       this.cooldownUntil.set(model, Math.max(prev, now + waitMs));
     }
   }
@@ -93,6 +98,21 @@ class ModelHealthTracker {
   markSuccess(model) {
     if (!model) return;
     this.cooldownUntil.delete(model);
+  }
+
+  orderModels(models = [], now = Date.now()) {
+    const unique = [...new Set((Array.isArray(models) ? models : []).filter(Boolean))];
+    const healthy = [];
+    const cooling = [];
+    const unavailable = [];
+    for (const model of unique) {
+      const until = this.cooldownUntil.get(model) || 0;
+      if (until === Infinity) unavailable.push(model);
+      else if (until > now) cooling.push({ model, until });
+      else healthy.push(model);
+    }
+    cooling.sort((a, b) => a.until - b.until);
+    return [...healthy, ...cooling.map(item => item.model), ...unavailable];
   }
 
   pickModel(primary = DEFAULT_GEMINI_MODEL, attempt = 0, now = Date.now()) {
@@ -1630,6 +1650,7 @@ async function callSummaryModel({
   maxOutputTokens,
   timeoutMs,
   attemptModels,
+  modelHealth = null,
   key,
   signal,
   fetchImpl,
@@ -1668,10 +1689,12 @@ async function callSummaryModel({
         emptyErr.retryable = true;
         throw emptyErr;
       }
+      modelHealth?.markSuccess(attemptModel);
       return parseSummaryJson(raw, finishReason);
     } catch (error) {
       lastError = error;
       if (signal?.aborted) throw error;
+      modelHealth?.markFailure(attemptModel, error);
       const isTimeout = error?.name === 'TimeoutError';
       const isUnavailable = Boolean(error?.modelUnavailable || error?.status === 404);
       if (isTimeout || isUnavailable) {
@@ -1698,6 +1721,7 @@ async function summarizeConversation({
   level = DEFAULT_SUMMARY_LEVEL,
   customVocabulary = '',
   model = DEFAULT_POLISH_MODEL,
+  modelHealth = null,
   key,
   signal,
   fetchImpl = fetch,
@@ -1752,7 +1776,12 @@ async function summarizeConversation({
   if (!seenLangs.has(targetName)) detectedLanguages.push(targetName);
 
   const glossaryHint = glossaryPromptSuffix(customVocabulary, 60);
-  const attemptModels = [model, model, ...(Array.isArray(fallbackModels) ? fallbackModels.filter(m => m && m !== model) : [])];
+  const rawModels = [model, ...(Array.isArray(fallbackModels) ? fallbackModels : [])];
+  const orderedBase = modelHealth
+    ? modelHealth.orderModels(rawModels)
+    : [...new Set(rawModels.filter(Boolean))];
+  const primaryModel = orderedBase[0] || model;
+  const attemptModels = [primaryModel, primaryModel, ...orderedBase.slice(1)];
 
   let parsed;
   if (bilingualChars <= maxTranscriptChars) {
@@ -1762,6 +1791,7 @@ async function summarizeConversation({
       maxOutputTokens: levelSpec.maxOutputTokens,
       timeoutMs: levelSpec.timeoutMs,
       attemptModels,
+      modelHealth,
       key,
       signal,
       fetchImpl,
@@ -1774,6 +1804,7 @@ async function summarizeConversation({
       maxOutputTokens: levelSpec.maxOutputTokens,
       timeoutMs: levelSpec.timeoutMs,
       attemptModels,
+      modelHealth,
       key,
       signal,
       fetchImpl,
@@ -1788,12 +1819,18 @@ async function summarizeConversation({
     const partNotes = [];
     for (let idx = 0; idx < chunks.length; idx++) {
       const chunkLines = chunks[idx];
+      const partOrdered = modelHealth
+        ? modelHealth.orderModels(rawModels)
+        : orderedBase;
+      const partPrimary = partOrdered[0] || primaryModel;
+      const partAttemptModels = [partPrimary, partPrimary, ...partOrdered.slice(1)];
       const partParsed = await callSummaryModel({
         systemPrompt: mapSystemPrompt,
         userText: `Transcript part ${idx + 1} of ${chunks.length}:\n${chunkLines.join('\n')}`,
         maxOutputTokens: 2048,
         timeoutMs: 45000,
-        attemptModels,
+        attemptModels: partAttemptModels,
+        modelHealth,
         key,
         signal,
         fetchImpl,
@@ -1812,12 +1849,18 @@ async function summarizeConversation({
       ].filter(Boolean).join('\n');
       partNotes.push(noteBlock);
     }
+    const reduceOrdered = modelHealth
+      ? modelHealth.orderModels(rawModels)
+      : orderedBase;
+    const reducePrimary = reduceOrdered[0] || primaryModel;
+    const reduceAttemptModels = [reducePrimary, reducePrimary, ...reduceOrdered.slice(1)];
     parsed = await callSummaryModel({
       systemPrompt: buildSummarySystemPrompt(normalizedLevel, targetName, glossaryHint, true),
       userText: `Chronological notes from the full conversation (${chunks.length} parts):\n\n${partNotes.join('\n\n')}`,
       maxOutputTokens: levelSpec.maxOutputTokens,
       timeoutMs: levelSpec.timeoutMs,
-      attemptModels,
+      attemptModels: reduceAttemptModels,
+      modelHealth,
       key,
       signal,
       fetchImpl,
@@ -2374,6 +2417,7 @@ async function transcribeAudioOffline({
   customVocabulary = '',
   model = DEFAULT_POLISH_MODEL,
   fallbackModels = null,
+  modelHealth = null,
   key,
   signal,
   timeoutMs = 90000,
@@ -2420,10 +2464,22 @@ async function transcribeAudioOffline({
   }
 
   const defaultFallbacks = [DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'];
-  const attemptModels = [...new Set([
+  const baseAttemptModels = [...new Set([
     model || DEFAULT_POLISH_MODEL,
     ...(Array.isArray(fallbackModels) && fallbackModels.length ? fallbackModels : defaultFallbacks),
   ].filter(Boolean))];
+  const failedModels = new Set();
+  const pickAttemptModels = (preferred = []) => {
+    const merged = [...new Set([...preferred, ...baseAttemptModels].filter(Boolean))];
+    const ordered = modelHealth ? modelHealth.orderModels(merged) : merged;
+    const ok = [];
+    const bad = [];
+    for (const m of ordered) {
+      if (failedModels.has(m)) bad.push(m);
+      else ok.push(m);
+    }
+    return [...ok, ...bad];
+  };
 
   const fallbackLanguage = source === 'auto' ? 'auto' : source;
   const sourceLocked = source && source !== 'auto' && Object.hasOwn(LANGUAGES, source);
@@ -2449,7 +2505,7 @@ Rules:
 
   const allSegments = [];
   const contextParagraphs = [];
-  let modelUsed = attemptModels[0] || DEFAULT_POLISH_MODEL;
+  let modelUsed = pickAttemptModels()[0] || DEFAULT_POLISH_MODEL;
 
   const transcribeSingleChunk = async (chunk, partIndex, partTotal, rollingContext) => {
     const contextBlock = rollingContext.length
@@ -2461,10 +2517,11 @@ Rules:
       : '';
     const userText = `${partLabel}${durationHint}${contextBlock}Transcribe this audio clip verbatim with strict speaker-turn separation into JSON segments.`;
 
+    const chunkModels = pickAttemptModels();
     let chunkRaw = '';
     let lastError = null;
-    for (let m = 0; m < attemptModels.length; m++) {
-      const attemptModel = attemptModels[m];
+    for (let m = 0; m < chunkModels.length; m++) {
+      const attemptModel = chunkModels[m];
       try {
         const response = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(attemptModel)}:generateContent`, {
           method: 'POST',
@@ -2490,6 +2547,8 @@ Rules:
         if (payload?.promptFeedback?.blockReason) {
           chunkRaw = '{"segments":[]}';
           modelUsed = attemptModel;
+          modelHealth?.markSuccess(attemptModel);
+          failedModels.delete(attemptModel);
           lastError = null;
           break;
         }
@@ -2501,11 +2560,15 @@ Rules:
           throw emptyErr;
         }
         modelUsed = attemptModel;
+        modelHealth?.markSuccess(attemptModel);
+        failedModels.delete(attemptModel);
         lastError = null;
         break;
       } catch (error) {
         lastError = error;
         if (signal?.aborted) throw error;
+        failedModels.add(attemptModel);
+        modelHealth?.markFailure(attemptModel, error);
         const canFallback = (
           error?.retryable
           || error?.rateLimited
@@ -2514,7 +2577,7 @@ Rules:
           || error?.status === 429
           || error?.status === 404
           || error?.name === 'TimeoutError'
-        ) && m < attemptModels.length - 1;
+        ) && m < chunkModels.length - 1;
         if (!canFallback) throw error;
         await sleep(error?.modelUnavailable || error?.name === 'TimeoutError' ? 0 : retryDelayMs, signal);
       }
@@ -2689,10 +2752,11 @@ Rules:
     };
     const userText = `Translate the following dialogue segments into ${targetName}:\n${JSON.stringify(payloadObj)}`;
 
+    const batchModels = pickAttemptModels([translateModelUsed, modelUsed]);
     let batchRaw = '';
     let lastError = null;
-    for (let m = 0; m < attemptModels.length; m++) {
-      const attemptModel = attemptModels[m];
+    for (let m = 0; m < batchModels.length; m++) {
+      const attemptModel = batchModels[m];
       try {
         const response = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(attemptModel)}:generateContent`, {
           method: 'POST',
@@ -2712,6 +2776,8 @@ Rules:
         if (payload?.promptFeedback?.blockReason) {
           batchRaw = '{"translations":[]}';
           translateModelUsed = attemptModel;
+          modelHealth?.markSuccess(attemptModel);
+          failedModels.delete(attemptModel);
           lastError = null;
           break;
         }
@@ -2723,11 +2789,15 @@ Rules:
           throw emptyErr;
         }
         translateModelUsed = attemptModel;
+        modelHealth?.markSuccess(attemptModel);
+        failedModels.delete(attemptModel);
         lastError = null;
         break;
       } catch (error) {
         lastError = error;
         if (signal?.aborted) throw error;
+        failedModels.add(attemptModel);
+        modelHealth?.markFailure(attemptModel, error);
         const canFallback = (
           error?.retryable
           || error?.rateLimited
@@ -2736,7 +2806,7 @@ Rules:
           || error?.status === 429
           || error?.status === 404
           || error?.name === 'TimeoutError'
-        ) && m < attemptModels.length - 1;
+        ) && m < batchModels.length - 1;
         if (!canFallback) break;
         await sleep(error?.modelUnavailable || error?.name === 'TimeoutError' ? 0 : retryDelayMs, signal);
       }
@@ -2755,19 +2825,35 @@ Rules:
         translated = parsedList[idx]?.translation || '';
       }
       if (!translated && !signal?.aborted) {
-        try {
-          translated = await translate({
-            text: seg.text,
-            target,
-            source: seg.language && seg.language !== 'auto' ? seg.language : source,
-            customVocabulary,
-            model: attemptModels[0] || DEFAULT_GEMINI_MODEL,
-            key,
-            signal,
-            fetchImpl,
-          });
-        } catch {
-          translated = '';
+        const segModels = pickAttemptModels([translateModelUsed, modelUsed, DEFAULT_GEMINI_MODEL]);
+        const maxSegAttempts = Math.min(2, segModels.length);
+        for (let sm = 0; sm < maxSegAttempts; sm++) {
+          const segModel = segModels[sm];
+          try {
+            translated = await translate({
+              text: seg.text,
+              target,
+              source: seg.language && seg.language !== 'auto' ? seg.language : source,
+              customVocabulary,
+              model: segModel,
+              timeoutMs: 15000,
+              firstByteTimeoutMs: 6000,
+              key,
+              signal,
+              fetchImpl,
+            });
+            if (translated) {
+              translateModelUsed = segModel;
+              modelHealth?.markSuccess(segModel);
+              failedModels.delete(segModel);
+              break;
+            }
+          } catch (error) {
+            if (signal?.aborted) break;
+            failedModels.add(segModel);
+            modelHealth?.markFailure(segModel, error);
+            translated = '';
+          }
         }
       }
       seg.translation = translated;

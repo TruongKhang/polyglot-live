@@ -16,6 +16,7 @@ const {
   DEFAULT_POLISH_MODEL,
   GEMINI_LIVE_STT_MODEL,
   GEMINI_LIVE_TRANSLATE_MODEL,
+  ModelHealthTracker,
   translationModelForAttempt,
   normalizeSettings,
   exportTranscript,
@@ -48,6 +49,7 @@ let sessionRecorder = null;
 let lastFinalizedAudio = null;
 let storageWarning = '';
 const history = new Map();
+const offlineModelHealth = new ModelHealthTracker({ cooldownMs: 60000, timeoutCooldownMs: 300000 });
 let retryQueue;
 const uiURL = 'app://polyglot/index.html';
 const KEY_PAGES = {
@@ -779,6 +781,7 @@ function registerIPC() {
       customVocabulary: settings.customVocabulary,
       model,
       fallbackModels,
+      modelHealth: offlineModelHealth,
       key: keys.gemini,
       onProgress: progress => send({ type: 'refine-progress', id, ...progress }),
     });
@@ -870,6 +873,7 @@ function registerIPC() {
         customVocabulary: settings.customVocabulary,
         model,
         fallbackModels,
+        modelHealth: offlineModelHealth,
         key: keys.gemini,
         onProgress: progress => send({ type: 'refine-progress', id, ...progress }),
       });
@@ -926,6 +930,7 @@ function registerIPC() {
         customVocabulary: settings.customVocabulary,
         model: settings.polishModel || settings.model || DEFAULT_POLISH_MODEL,
         fallbackModels: [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))],
+        modelHealth: offlineModelHealth,
         key: keys.gemini,
       });
       const updated = historyStore.updateSummary(id, summary) || { ...record, summary };

@@ -3,6 +3,8 @@ import path from 'node:path';
 import {
   DEFAULT_POLISH_MODEL,
   DEFAULT_GEMINI_MODEL,
+  TRANSLATION_FALLBACK_MODELS,
+  ModelHealthTracker,
   LANGUAGES,
   translate,
   transcribeAudioOffline,
@@ -81,25 +83,54 @@ function parseJsonSafe(raw) {
   }
 }
 
-async function callGeminiJsonJudge({ systemPrompt, userText, key, model = DEFAULT_POLISH_MODEL, fetchImpl = globalThis.fetch, timeoutMs = 35000 }) {
-  const res = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST',
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: 'user', parts: [{ text: userText }] }],
-      generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 1024 },
-    }),
-  });
-  if (!res.ok) throw new Error(`Judge HTTP ${res.status}`);
-  const payload = await res.json();
-  const text = (payload?.candidates?.[0]?.content?.parts || [])
-    .filter(p => typeof p?.text === 'string' && !p.thought)
-    .map(p => p.text)
-    .join('')
-    .trim();
-  return parseJsonSafe(text);
+async function callGeminiJsonJudge({
+  systemPrompt,
+  userText,
+  key,
+  model = DEFAULT_POLISH_MODEL,
+  fallbackModels = [DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'],
+  modelHealth = null,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 20000,
+}) {
+  const candidates = modelHealth
+    ? modelHealth.orderModels([model, ...fallbackModels])
+    : [...new Set([model, ...fallbackModels].filter(Boolean))];
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const attemptModel = candidates[i];
+    try {
+      const res = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(attemptModel)}:generateContent`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userText }] }],
+          generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 1024 },
+        }),
+      });
+      if (!res.ok) {
+        const err = new Error(`Judge HTTP ${res.status}`);
+        err.status = res.status;
+        if (res.status === 404) err.modelUnavailable = true;
+        else if (res.status === 429) err.rateLimited = true;
+        throw err;
+      }
+      const payload = await res.json();
+      const text = (payload?.candidates?.[0]?.content?.parts || [])
+        .filter(p => typeof p?.text === 'string' && !p.thought)
+        .map(p => p.text)
+        .join('')
+        .trim();
+      modelHealth?.markSuccess(attemptModel);
+      return parseJsonSafe(text);
+    } catch (err) {
+      lastErr = err;
+      modelHealth?.markFailure(attemptModel, err);
+    }
+  }
+  throw lastErr || new Error('Judge failed.');
 }
 
 const sleep = ms => (ms > 0 ? new Promise(r => setTimeout(r, ms)) : Promise.resolve());
@@ -278,6 +309,7 @@ export async function evaluateOfflineTrack({
   target = 'en',
   model = DEFAULT_POLISH_MODEL,
   fallbackModels = [DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'],
+  modelHealth = null,
   fetchImpl = globalThis.fetch,
 }) {
   const bytes = new Uint8Array(fs.readFileSync(track.wavPath));
@@ -294,6 +326,8 @@ export async function evaluateOfflineTrack({
     target,
     model,
     fallbackModels,
+    modelHealth,
+    timeoutMs: durationSec > 0 && durationSec <= 30 ? 30000 : 75000,
     key,
     fetchImpl,
   });
@@ -378,6 +412,7 @@ export async function evaluateTranslationQuality({
   target = 'en',
   key,
   model = DEFAULT_POLISH_MODEL,
+  modelHealth = null,
   fetchImpl = globalThis.fetch,
   useJudge = true,
 }) {
@@ -422,6 +457,7 @@ export async function evaluateTranslationQuality({
         }),
         key,
         model,
+        modelHealth,
         fetchImpl,
       });
       if (parsed && Number.isFinite(parsed.adequacy)) {
@@ -451,6 +487,7 @@ export async function evaluateIsolatedTranslation({
   target = 'en',
   key,
   model = DEFAULT_GEMINI_MODEL,
+  modelHealth = null,
   fetchImpl = globalThis.fetch,
   useJudge = true,
 }) {
@@ -473,19 +510,34 @@ export async function evaluateIsolatedTranslation({
 
   const translatedSegments = [];
   for (const item of inputs) {
-    try {
-      const text = await translate({
-        text: item.text,
-        source,
-        target,
-        model,
-        key,
-        fetchImpl,
-      });
-      translatedSegments.push({ ...item, translation: text || '', done: Boolean(text && text.trim()) });
-    } catch {
-      translatedSegments.push({ ...item, translation: '', done: false });
+    const candidates = modelHealth
+      ? modelHealth.orderModels([model, ...TRANSLATION_FALLBACK_MODELS])
+      : [...new Set([model, ...TRANSLATION_FALLBACK_MODELS].filter(Boolean))];
+    const maxAttempts = Math.min(2, candidates.length);
+    let text = '';
+    for (let a = 0; a < maxAttempts; a++) {
+      const attemptModel = candidates[a];
+      try {
+        text = await translate({
+          text: item.text,
+          source,
+          target,
+          model: attemptModel,
+          timeoutMs: 12000,
+          firstByteTimeoutMs: 5000,
+          key,
+          fetchImpl,
+        });
+        if (text && text.trim()) {
+          modelHealth?.markSuccess(attemptModel);
+          break;
+        }
+      } catch (err) {
+        modelHealth?.markFailure(attemptModel, err);
+        text = '';
+      }
     }
+    translatedSegments.push({ ...item, translation: text || '', done: Boolean(text && text.trim()) });
   }
 
   const transRes = await evaluateTranslationQuality({
@@ -495,6 +547,7 @@ export async function evaluateIsolatedTranslation({
     target,
     key,
     model,
+    modelHealth,
     fetchImpl,
     useJudge,
   });
@@ -509,6 +562,7 @@ export async function evaluateSummaryQuality({
   key,
   model = DEFAULT_POLISH_MODEL,
   fallbackModels = [DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'],
+  modelHealth = null,
   fetchImpl = globalThis.fetch,
   useJudge = true,
 }) {
@@ -517,7 +571,7 @@ export async function evaluateSummaryQuality({
   for (const level of ['brief', 'standard', 'detailed']) {
     try {
       levels[level] = await summarizeConversation({
-        segments, source, target, level, model, fallbackModels, key, fetchImpl,
+        segments, source, target, level, model, fallbackModels, modelHealth, key, fetchImpl,
       });
     } catch (err) {
       levels[level] = { status: 'failed', error: err.message, overview: '', sections: [], keyPoints: [] };
@@ -553,6 +607,7 @@ export async function evaluateSummaryQuality({
         }),
         key,
         model,
+        modelHealth,
         fetchImpl,
       });
       if (parsed && Number.isFinite(parsed.detailedFactsHit)) {
@@ -596,6 +651,7 @@ export async function evaluateLiveTrack({
   target = 'en',
   model = DEFAULT_POLISH_MODEL,
   fallbackModels = [DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'],
+  modelHealth = new ModelHealthTracker({ cooldownMs: 60000, timeoutCooldownMs: 600000 }),
   liveMode = 'offline',
   noiseMode = '',
   runThroughWorklet = false,
@@ -603,12 +659,17 @@ export async function evaluateLiveTrack({
   useJudge = true,
   pace = 1.0,
   waitAfterStopMs = 2500,
+  onProgress = null,
   fetchImpl = globalThis.fetch,
   WebSocketImpl,
 }) {
   const source = track.source || 'ko';
+  const trackStart = Date.now();
+  const log = msg => { if (typeof onProgress === 'function') onProgress(msg); };
   let streamRes = null;
   if (liveMode === 'stream' || liveMode === 'both') {
+    log(`[live-eval] ${track.id}: stream...`);
+    const t0 = Date.now();
     streamRes = await evaluateLiveStreamTrack({
       track,
       key,
@@ -621,20 +682,30 @@ export async function evaluateLiveTrack({
       fetchImpl,
       WebSocketImpl,
     });
+    log(`[live-eval] ${track.id}: stream done in ${((Date.now() - t0) / 1000).toFixed(1)}s (stt=${streamRes.sttScore})`);
   }
 
   let offRes = null;
   if (liveMode === 'offline' || liveMode === 'both') {
-    offRes = await evaluateOfflineTrack({ track, key, target, model, fallbackModels, fetchImpl });
+    log(`[live-eval] ${track.id}: offline...`);
+    const t0 = Date.now();
+    offRes = await evaluateOfflineTrack({ track, key, target, model, fallbackModels, modelHealth, fetchImpl });
+    log(`[live-eval] ${track.id}: offline done in ${((Date.now() - t0) / 1000).toFixed(1)}s (model=${offRes.modelUsed}, stt=${offRes.sttScore})`);
   }
 
   const primarySegs = offRes ? offRes.segments : (streamRes?.segments || []);
-  const transRes = await evaluateTranslationQuality({ segments: primarySegs, track, source, target, key, model, fetchImpl, useJudge });
+  log(`[live-eval] ${track.id}: translate...`);
+  const tTrans = Date.now();
+  const transRes = await evaluateTranslationQuality({ segments: primarySegs, track, source, target, key, model, modelHealth, fetchImpl, useJudge });
   let isoTransRes = null;
   if (evalIsolatedTranslation && track.groundTruth && target !== source) {
-    isoTransRes = await evaluateIsolatedTranslation({ track, source, target, key, model: DEFAULT_GEMINI_MODEL, fetchImpl, useJudge });
+    isoTransRes = await evaluateIsolatedTranslation({ track, source, target, key, model: DEFAULT_GEMINI_MODEL, modelHealth, fetchImpl, useJudge });
   }
-  const sumRes = await evaluateSummaryQuality({ segments: primarySegs, track, source, target, key, model, fallbackModels, fetchImpl, useJudge });
+  log(`[live-eval] ${track.id}: translate done in ${((Date.now() - tTrans) / 1000).toFixed(1)}s (e2e=${transRes.score}, iso=${isoTransRes?.score ?? 'n/a'})`);
+  log(`[live-eval] ${track.id}: summary...`);
+  const tSum = Date.now();
+  const sumRes = await evaluateSummaryQuality({ segments: primarySegs, track, source, target, key, model, fallbackModels, modelHealth, fetchImpl, useJudge });
+  log(`[live-eval] ${track.id}: summary done in ${((Date.now() - tSum) / 1000).toFixed(1)}s (status=${sumRes.summaryStatus}, score=${sumRes.score}) · track total ${((Date.now() - trackStart) / 1000).toFixed(1)}s`);
 
   const cerUplift = (streamRes && !streamRes.skipped && streamRes.liveCer !== null && offRes && offRes.cer !== null)
     ? Number((streamRes.liveCer - offRes.cer).toFixed(4))
@@ -711,6 +782,8 @@ export async function runLiveAudioEval({
   useJudge = true,
   model = DEFAULT_POLISH_MODEL,
   fallbackModels = [DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'],
+  modelHealth = new ModelHealthTracker({ cooldownMs: 60000, timeoutCooldownMs: 600000 }),
+  onProgress = msg => console.error(msg),
   fetchImpl = globalThis.fetch,
   WebSocketImpl,
 }) {
@@ -725,18 +798,24 @@ export async function runLiveAudioEval({
   }
 
   const results = [];
-  for (const track of selected) {
+  for (let i = 0; i < selected.length; i++) {
+    const track = selected[i];
+    if (typeof onProgress === 'function') {
+      onProgress(`[live-eval] [${i + 1}/${selected.length}] ${track.id} (mode=${liveMode}, model=${model})`);
+    }
     results.push(await evaluateLiveTrack({
       track,
       key,
       target,
       model,
       fallbackModels,
+      modelHealth,
       liveMode,
       noiseMode,
       runThroughWorklet,
       evalIsolatedTranslation,
       useJudge,
+      onProgress,
       fetchImpl,
       WebSocketImpl,
     }));

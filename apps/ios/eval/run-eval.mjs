@@ -63,6 +63,7 @@ function parseArgs(argv) {
     verifyPrBaselinePath: '',
     live: false,
     liveMode: 'offline',
+    liveModel: '',
     noiseMode: '',
     withWorklet: false,
     isolatedTrans: true,
@@ -88,6 +89,7 @@ function parseArgs(argv) {
     else if (a === '--verify-pr-baseline') opts.verifyPrBaselinePath = argv[++i] || '';
     else if (a === '--live') opts.live = true;
     else if (a === '--live-mode') opts.liveMode = argv[++i] || 'offline';
+    else if (a === '--live-model') opts.liveModel = argv[++i] || '';
     else if (a === '--noise-mode') opts.noiseMode = argv[++i] || '';
     else if (a === '--with-worklet') opts.withWorklet = true;
     else if (a === '--no-isolated-trans') opts.isolatedTrans = false;
@@ -1108,6 +1110,7 @@ async function main() {
       target: opts.target,
       ref: opts.ref,
       liveMode: opts.liveMode,
+      ...(opts.liveModel ? { model: opts.liveModel } : {}),
       noiseMode: opts.noiseMode,
       runThroughWorklet: opts.withWorklet,
       evalIsolatedTranslation: opts.isolatedTrans,
@@ -1115,6 +1118,7 @@ async function main() {
       minTranslationScore: opts.liveMinTrans,
       useJudge: opts.useJudge,
     });
+    report.durationMs = Date.now() - startedAt;
     if (report.live && report.live.thresholdsPassed === false) {
       report.passed = false;
       for (const msg of report.live.thresholdFailures || []) console.error(`LIVE THRESHOLD FAIL: ${msg}`);
