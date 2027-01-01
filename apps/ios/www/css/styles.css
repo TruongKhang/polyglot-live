@@ -2168,8 +2168,32 @@ dialog select {
     height: 44px;
   }
 
-  #focus-button {
+  .toolbar-actions {
     width: 100%;
+    display: flex;
+    gap: 6px;
+  }
+
+  .toolbar-actions .button {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 44px;
+    justify-content: center;
+    padding: 8px 10px;
+    background: #f5f7f1;
+    border: 1px solid #e3e8dc;
+  }
+
+  .toolbar-actions .two-way-button.active,
+  .toolbar-actions .two-way-button[aria-pressed=true] {
+    background: #e3efe0;
+    border-color: #9fc191;
+    color: var(--green);
+    font-weight: 600;
+  }
+
+  #focus-button {
+    width: auto;
     justify-content: center;
     background: #f5f7f1;
     border: 1px solid #e3e8dc;
@@ -2428,6 +2452,18 @@ dialog select {
     width: auto;
     flex: 1;
   }
+  .toolbar-actions {
+    width: auto;
+    flex-shrink: 0;
+    display: flex;
+    gap: 6px;
+  }
+  .toolbar-actions .button {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 44px;
+    padding: 6px 10px;
+  }
   #focus-button {
     width: auto;
     flex-shrink: 0;
@@ -2476,6 +2512,42 @@ dialog select {
     scroll-behavior: auto !important;
     transition: none !important;
   }
+}
+
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.two-way-button {
+  border: 1px solid #dfe5d7;
+  background: #f7f9f3;
+  color: #556b4d;
+}
+
+.two-way-button.active,
+.two-way-button[aria-pressed=true] {
+  background: #e3efe0;
+  border-color: #9fc191;
+  color: var(--green);
+  font-weight: 600;
+}
+
+.column-headings .col-heading-title {
+  color: inherit;
+  background: transparent;
+  border-radius: 0;
+  font-weight: inherit;
+  font-size: inherit;
+  letter-spacing: inherit;
+  padding: 0;
+  margin: 0;
+}
+
+.new-two-way-label {
+  margin: 0 0 16px;
 }
 
 #follow-button.jump-latest {

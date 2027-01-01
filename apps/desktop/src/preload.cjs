@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('polyglot', {
   reset: () => invoke('speech:reset'),
   setTarget: target => invoke('speech:target', target),
   setSource: source => invoke('speech:source', source),
+  setTwoWay: twoWay => invoke('speech:twoWay', Boolean(twoWay)),
   setLanguages: data => invoke('speech:languages', data),
   retry: id => invoke('speech:retry', id),
   pin: value => invoke('window:pin', value),

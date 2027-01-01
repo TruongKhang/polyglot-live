@@ -21,6 +21,9 @@ import {
   base64ToBytes,
   filterNonSpeechTranscript,
   filterTranscriptForSource,
+  filterTranscriptForPair,
+  isTwoWayPair,
+  resolveTwoWayRouting,
   mergeTranscript,
   findLiveSentenceSplit,
   normalizeSettings,
@@ -93,12 +96,15 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini-live-translate', 'gemini', 'groq', 'deepgram', 'soniox']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true, summaryLevel: 'standard', googleDriveClientId: '', googleDriveSyncEnabled: true,
+    source: 'auto', target: 'en', twoWay: false, sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true, summaryLevel: 'standard', googleDriveClientId: '', googleDriveSyncEnabled: true,
   });
   const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed' });
   assert.deepEqual(valid, {
-    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed', googleDriveClientId: '', googleDriveSyncEnabled: true,
+    source: 'ko', target: 'en', twoWay: false, sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed', googleDriveClientId: '', googleDriveSyncEnabled: true,
   });
+  assert.equal(normalizeSettings({ source: 'en', target: 'ko', twoWay: true }).twoWay, true);
+  assert.equal(normalizeSettings({ source: 'auto', target: 'ko', twoWay: true }).twoWay, false);
+  assert.equal(normalizeSettings({ source: 'en', target: 'en', twoWay: true }).twoWay, false);
   assert.equal(normalizeSettings({ sttProvider: 'gemini-live-translate' }).sttProvider, 'gemini-live-translate');
   assert.equal(normalizeSettings({ sttProvider: 'soniox' }).sttProvider, 'soniox');
   assert.equal(normalizeSettings({ polishModel: 'gemini-4-hydrogen' }).polishModel, 'gemini-4-hydrogen');
@@ -2761,4 +2767,171 @@ test('ModelHealthTracker.orderModels deprioritizes timed-out models and shares c
   });
   assert.equal(sumRes.status, 'ready');
   assert.deepEqual(sumModels, ['gemini-3.5-flash-lite']);
+});
+
+test('isTwoWayPair, filterTranscriptForPair, and resolveTwoWayRouting handle bilingual pairs accurately', () => {
+  assert.equal(isTwoWayPair('en', 'ko', true), true);
+  assert.equal(isTwoWayPair('en', 'ko', false), false);
+  assert.equal(isTwoWayPair('auto', 'ko', true), false);
+  assert.equal(isTwoWayPair('ko', 'ko', true), false);
+
+  assert.equal(filterTranscriptForPair('Let us review the API today.', 'en', 'ko').text, 'Let us review the API today.');
+  assert.equal(filterTranscriptForPair('이번 sprint 배포는 API 체크 후 진행해요.', 'en', 'ko').text, '이번 sprint 배포는 API 체크 후 진행해요.');
+  const drifted = filterTranscriptForPair('안녕하세요 привет 감사합니다', 'en', 'ko');
+  assert.equal(drifted.contaminated, true);
+  assert.equal(drifted.text, '안녕하세요 감사합니다');
+
+  assert.deepEqual(resolveTwoWayRouting('이번 sprint 배포는 API 체크 후 진행해요.', 'en', 'ko'), { language: 'ko', target: 'en', ambiguous: false });
+  assert.deepEqual(resolveTwoWayRouting('Let us check the deployment status today.', 'en', 'ko'), { language: 'en', target: 'ko', ambiguous: false });
+  assert.deepEqual(resolveTwoWayRouting('네', 'en', 'ko'), { language: 'ko', target: 'en', ambiguous: false });
+
+  assert.deepEqual(resolveTwoWayRouting('Tôi đang kiểm tra hệ thống hôm nay.', 'en', 'vi'), { language: 'vi', target: 'en', ambiguous: false });
+  assert.deepEqual(resolveTwoWayRouting('We should check the system today.', 'en', 'vi'), { language: 'en', target: 'vi', ambiguous: false });
+  assert.deepEqual(resolveTwoWayRouting('今日はいい天気ですね。', 'zh', 'ja'), { language: 'ja', target: 'zh', ambiguous: false });
+  assert.deepEqual(resolveTwoWayRouting('今天天气很好', 'zh', 'ja'), { language: 'zh', target: 'ja', ambiguous: false });
+
+  assert.deepEqual(resolveTwoWayRouting('12345', 'en', 'ko', 'ko'), { language: 'ko', target: 'en', ambiguous: false });
+  assert.deepEqual(resolveTwoWayRouting('12345', 'en', 'ko'), { language: 'en', target: 'ko', ambiguous: true });
+});
+
+test('SpeechSession two-way mode configures Gemini Live Tier 0/1, routes alternating EN/KO turns, downgrades live-translate, and configures Soniox two_way', async () => {
+  const sentSetups = [];
+  let rejectFirstSetup = true;
+  class TwoWaySocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; queueMicrotask(() => this.emit('open')); }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.setup) {
+        sentSetups.push(msg.setup);
+        if (rejectFirstSetup) {
+          rejectFirstSetup = false;
+          queueMicrotask(() => this.emit('message', JSON.stringify({ error: { message: 'multi languageCodes unsupported' } })));
+        } else {
+          queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+        }
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const events = [];
+  const translatedCalls = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live-translate', source: 'en', target: 'ko', twoWay: true, liveInterval: 0, refineContext: false },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    {
+      WebSocketImpl: TwoWaySocket,
+      paragraphGapMs: 5000,
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const prompt = body.systemInstruction.parts[0].text;
+        const speechText = JSON.parse(body.contents[0].parts[0].text).currentSpeech;
+        translatedCalls.push({ prompt, speechText });
+        const reply = /Korean/.test(prompt.split('translate into')[1] || '') ? '좋아요, 시작합시다.' : 'Okay, let us start.';
+        return fakeStream([{ candidates: [{ content: { parts: [{ text: reply }] }, finishReason: 'STOP' }] }]);
+      },
+    },
+  );
+
+  try {
+    assert.equal(speech.provider(), 'gemini-live');
+    await speech.start(16000, 0);
+    assert.equal(sentSetups.length, 2);
+    assert.deepEqual(sentSetups[0].inputAudioTranscription.languageCodes, ['en-US', 'ko-KR']);
+    assert.equal(sentSetups[0].inputAudioTranscription.mode, 'VERBATIM');
+    assert.equal(sentSetups[1].inputAudioTranscription.languageCodes, undefined);
+    assert.equal(sentSetups[1].inputAudioTranscription.mode, 'VERBATIM');
+
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: 'Okay, let us start the meeting now.', finished: true } } }));
+    await new Promise(r => setTimeout(r, 40));
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '네, 지금 회의를 시작하겠습니다.', finished: true } } }));
+    await new Promise(r => setTimeout(r, 60));
+
+    const finals = events.filter(e => e.type === 'segment' && e.segment.final);
+    const uniqueIds = [...new Set(finals.map(e => e.segment.id))];
+    assert.equal(uniqueIds.length, 2);
+    const seg1 = finals.filter(e => e.segment.id === uniqueIds[0]).at(-1).segment;
+    const seg2 = finals.filter(e => e.segment.id === uniqueIds[1]).at(-1).segment;
+    assert.equal(seg1.language, 'en');
+    assert.equal(seg1.target, 'ko');
+    assert.equal(seg2.language, 'ko');
+    assert.equal(seg2.target, 'en');
+    assert.equal(translatedCalls.length, 2);
+
+    await speech.setTwoWay(false);
+    assert.equal(speech.isTwoWay(), false);
+    assert.equal(speech.provider(), 'gemini-live-translate');
+    assert.ok(sentSetups.length >= 3);
+  } finally {
+    speech.dispose();
+  }
+
+  let sonioxConfig = null;
+  class SonioxMock extends EventEmitter {
+    constructor() { super(); this.readyState = 1; queueMicrotask(() => this.emit('open')); }
+    send(raw) { if (typeof raw === 'string' && raw.startsWith('{')) sonioxConfig = JSON.parse(raw); }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+  const sx = new SpeechSession(
+    { sttProvider: 'soniox', source: 'en', target: 'ko', twoWay: true },
+    { soniox: 'sx-key' },
+    () => {},
+    { WebSocketImpl: SonioxMock },
+  );
+  try {
+    await sx.start(16000, 0);
+    assert.deepEqual(sonioxConfig.translation, { type: 'two_way', language_a: 'en', language_b: 'ko' });
+    assert.deepEqual(sonioxConfig.language_hints, ['en', 'ko']);
+  } finally {
+    sx.dispose();
+  }
+});
+
+test('transcribeAudioOffline two-way mode routes EN and KO segments bidirectionally and skips self-copy', async () => {
+  let stage1Prompt = '';
+  let stage2Payload = null;
+  const res = await transcribeAudioOffline({
+    audioBytes: encodeWav(makeSpeechPcm(1000)),
+    source: 'en',
+    target: 'ko',
+    twoWay: true,
+    key: 'gem-key',
+    fetchImpl: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      const isStage1 = Boolean(body.contents?.[0]?.parts?.some(p => p.inlineData));
+      const isStream = String(url).includes(':streamGenerateContent');
+      if (isStage1) {
+        stage1Prompt = body.systemInstruction.parts[0].text;
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ segments: [
+            { start: '00:00', end: '00:02', speaker: 0, language: 'en', text: 'Can we ship today?' },
+            { start: '00:03', end: '00:05', speaker: 1, language: 'ko', text: '네, 오늘 배포할 수 있습니다.' },
+          ] }) }] } }],
+        }));
+      }
+      if (isStream) {
+        return fakeStream([{ candidates: [{ content: { parts: [{ text: '오늘 배포할 수 있을까요?' }] }, finishReason: 'STOP' }] }]);
+      }
+      stage2Payload = JSON.parse(body.contents[0].parts[0].text.replace(/^.*:\n/, ''));
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ translations: [
+          { id: 'seg-off-2', translation: 'Yes, we can ship today.' },
+        ] }) }] } }],
+      }));
+    },
+  });
+
+  assert.match(stage1Prompt, /two-way bilingual conversation/);
+  assert.equal(stage2Payload.segments[0].targetLanguage, 'Korean');
+  assert.equal(stage2Payload.segments[1].targetLanguage, 'English');
+  assert.equal(res.segments[0].language, 'en');
+  assert.equal(res.segments[0].target, 'ko');
+  assert.equal(res.segments[0].translation, '오늘 배포할 수 있을까요?');
+  assert.equal(res.segments[1].language, 'ko');
+  assert.equal(res.segments[1].target, 'en');
+  assert.equal(res.segments[1].translation, 'Yes, we can ship today.');
+  assert.equal('_twoWayAmbiguous' in res.segments[0], false);
 });

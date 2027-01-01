@@ -15,6 +15,9 @@ import {
   bytesToBase64,
   filterNonSpeechTranscript,
   filterTranscriptForSource,
+  filterTranscriptForPair,
+  isTwoWayPair,
+  resolveTwoWayRouting,
   mergeTranscript,
   findLiveSentenceSplit,
   sleep,
@@ -201,7 +204,7 @@ class SpeechSession {
       deps = settingsOrOptions;
     }
 
-    this.settings = { sttProvider: 'gemini-live', source: 'auto', liveInterval: 1500, noiseMode: 'voice-focus', refineContext: true, ...settingsInput };
+    this.settings = { sttProvider: 'gemini-live', source: 'auto', twoWay: false, liveInterval: 1500, noiseMode: 'voice-focus', refineContext: true, ...settingsInput };
     this.effectiveProvider = this.settings.sttProvider || 'gemini-live';
     this.keys = { ...(keysInput || {}) };
     this.emit = typeof emitFn === 'function' ? emitFn : (() => {});
@@ -302,9 +305,15 @@ class SpeechSession {
         const chosenModel = this.pickModelForJob(job);
         const firstByteTimeoutMs = attempt === 0 ? 3500 : 5000;
         const timeoutMs = attempt === 0 ? 7500 : 10000;
+        const twoWay = this.isTwoWay();
         return this.translateFn({
           ...job,
-          source: this.settings.source,
+          source: twoWay ? (job.language || this.settings.source) : this.settings.source,
+          ...(twoWay ? {
+            twoWay: true,
+            twoWayPair: [this.settings.source, this.settings.target],
+            twoWayAmbiguous: Boolean(job.twoWayAmbiguous),
+          } : {}),
           recentChunks,
           refineContext: useRefinement,
           customVocabulary: this.settings.customVocabulary,
@@ -477,11 +486,12 @@ class SpeechSession {
     this.polishControllers.add(controller);
     const context = this.context.slice(-2);
 
+    const twoWay = this.isTwoWay();
     polishTranslation({
       text: fullSource,
       currentTranslation,
       target: para.target,
-      source: this.settings.source,
+      source: twoWay ? (para.language || this.settings.source) : this.settings.source,
       context,
       customVocabulary: this.settings.customVocabulary,
       model: polishModel,
@@ -510,13 +520,14 @@ class SpeechSession {
     });
   }
 
-  canMergeIntoActiveParagraph(target, speaker) {
+  canMergeIntoActiveParagraph(target, speaker, language = '') {
     if (!this.paragraphMerge) return false;
     const para = this.activeParagraph;
     if (!para || para.sealed) return false;
     if (this.paused || this.stopping || this.closed) return false;
     if (para.target !== target) return false;
     if (para.speaker !== speaker) return false;
+    if (this.isTwoWay() && language && para.language && para.language !== language) return false;
     if (weightedTextLen(this.paragraphCommittedText(para)) >= this.paragraphMaxWeightedChars) return false;
     return true;
   }
@@ -651,6 +662,7 @@ class SpeechSession {
     const target = options.target || this.settings.target;
     const language = options.language || (this.settings.source === 'auto' ? 'auto' : this.settings.source);
     const unconfirmed = options.unconfirmed === true;
+    const twoWayAmbiguous = options.twoWayAmbiguous === true;
     const initialTranslation = typeof options.initialTranslation === 'string' ? options.initialTranslation : '';
     const initialDone = options.initialDone === true && Boolean(initialTranslation);
     const contextSnapshot = options.contextSnapshot || this.context;
@@ -666,7 +678,10 @@ class SpeechSession {
 
     if (this.paragraphMerge && !options.bypassOrphan) {
       if (this.pendingOrphan) {
-        if (this.pendingOrphan.options.target === target && this.pendingOrphan.options.speaker === speaker) {
+        const sameDir = this.pendingOrphan.options.target === target
+          && this.pendingOrphan.options.speaker === speaker
+          && (!this.isTwoWay() || this.pendingOrphan.options.language === language);
+        if (sameDir) {
           const orphan = this.pendingOrphan;
           this.clearPendingOrphan();
           text = joinTextParts([orphan.text, text]);
@@ -697,7 +712,7 @@ class SpeechSession {
           end: safeEnd,
           interimId: clauseId,
           hadInterim,
-          options: { speaker, target, language, unconfirmed, contextSnapshot },
+          options: { speaker, target, language, unconfirmed, twoWayAmbiguous, contextSnapshot },
         };
         this.pendingOrphanTimer = setTimeout(() => this.flushPendingOrphan(false), this.orphanFlushMs);
         this.pendingOrphanTimer.unref?.();
@@ -708,7 +723,7 @@ class SpeechSession {
     this.maxEndTime = Math.max(this.maxEndTime, safeEnd);
 
     let para = this.activeParagraph;
-    const canMerge = this.canMergeIntoActiveParagraph(target, speaker);
+    const canMerge = this.canMergeIntoActiveParagraph(target, speaker, language);
     if (!canMerge && para) {
       this.sealActiveParagraph(true);
       para = null;
@@ -800,6 +815,7 @@ class SpeechSession {
         language,
         final: true,
         ...(unconfirmed ? { unconfirmed: true } : {}),
+        ...(twoWayAmbiguous ? { twoWayAmbiguous: true } : {}),
         target,
         start: safeStart,
         end: safeEnd,
@@ -844,12 +860,13 @@ class SpeechSession {
       speaker,
       language,
       final: false,
+      ...(options.twoWayAmbiguous ? { twoWayAmbiguous: true } : {}),
       target,
       start: safeStart,
       end: safeEnd,
     };
 
-    if (this.canMergeIntoActiveParagraph(target, speaker)) {
+    if (this.canMergeIntoActiveParagraph(target, speaker, language)) {
       const para = this.activeParagraph;
       if (para.sealTimer) {
         clearTimeout(para.sealTimer);
@@ -872,6 +889,10 @@ class SpeechSession {
         this.maybeSubmitInterim(clauseSegment);
       }
       return clauseSegment;
+    }
+
+    if (this.activeParagraph && !this.activeParagraph.sealed && this.activeParagraph.liveClauseId === clauseId) {
+      this.clearActiveLiveTail(clauseId);
     }
 
     this.emit({ type: 'segment', segment: clauseSegment });
@@ -982,7 +1003,25 @@ class SpeechSession {
 
   nextId() { return `${Date.now()}-${++this.sequence}`; }
 
+  isTwoWay() {
+    return isTwoWayPair(this.settings.source, this.settings.target, Boolean(this.settings.twoWay));
+  }
+
+  resolveSegmentDirection(text, hintedLanguage = '') {
+    if (this.isTwoWay()) {
+      return resolveTwoWayRouting(text, this.settings.source, this.settings.target, hintedLanguage);
+    }
+    return {
+      language: hintedLanguage || (this.settings.source === 'auto' ? 'auto' : this.settings.source),
+      target: this.settings.target,
+      ambiguous: false,
+    };
+  }
+
   provider() {
+    if (this.isTwoWay() && this.effectiveProvider === 'gemini-live-translate') {
+      return 'gemini-live';
+    }
     return this.effectiveProvider;
   }
 
@@ -1126,8 +1165,15 @@ class SpeechSession {
     }
 
     const inputAudioTranscription = { mode: 'VERBATIM' };
-    const bcp47 = toBcp47(this.settings.source);
-    if (bcp47) inputAudioTranscription.languageCodes = [bcp47];
+    if (this.isTwoWay()) {
+      if (tier === 0) {
+        const codes = [toBcp47(this.settings.source), toBcp47(this.settings.target)].filter(Boolean);
+        if (codes.length) inputAudioTranscription.languageCodes = codes;
+      }
+    } else {
+      const bcp47 = toBcp47(this.settings.source);
+      if (bcp47) inputAudioTranscription.languageCodes = [bcp47];
+    }
     const vocab = parseCustomVocabulary(this.settings.customVocabulary);
     if (vocab.length) inputAudioTranscription.customVocabulary = vocab.slice(0, 1000);
 
@@ -1172,6 +1218,26 @@ class SpeechSession {
         } catch (error) {
           lastError = error;
           if (!error?.setupRejected || this.closed || this.stopping || tier === 3) {
+            throw error;
+          }
+        }
+      }
+      throw lastError;
+    }
+
+    if (this.isTwoWay()) {
+      const tiers = [0, 1, 3].filter(t => t >= this.liveSetupTier);
+      let lastError;
+      for (let idx = 0; idx < tiers.length; idx++) {
+        const tier = tiers[idx];
+        try {
+          await this.connectGeminiLiveOnce(tier);
+          this.liveSetupTier = tier;
+          this.liveMinimalSetup = tier >= 3;
+          return;
+        } catch (error) {
+          lastError = error;
+          if (!error?.setupRejected || this.closed || this.stopping || idx === tiers.length - 1) {
             throw error;
           }
         }
@@ -1526,6 +1592,9 @@ class SpeechSession {
   inspectLiveText(text) {
     let cleaned = filterNonSpeechTranscript(text);
     if (this.records.size > 0) cleaned = cleaned.replace(/^[.,;:!?]+\s*/, '');
+    if (this.isTwoWay()) {
+      return filterTranscriptForPair(cleaned, this.settings.source, this.settings.target);
+    }
     return filterTranscriptForSource(cleaned, this.settings.source);
   }
 
@@ -1586,12 +1655,14 @@ class SpeechSession {
     if (this.recentLiveCommitted.length > 6) this.recentLiveCommitted = this.recentLiveCommitted.slice(-6);
 
     this.queue.cancel(clauseId);
+    const dir = this.resolveSegmentDirection(text);
     const directTrans = (this.provider() === 'gemini-live-translate' && !contaminated) ? this.currentLiveDirectTranslation() : '';
     const committedSeg = this.commitClause(text, start, end, {
       clauseId,
       speaker: null,
-      language: this.settings.source === 'auto' ? 'auto' : this.settings.source,
-      target: this.settings.target,
+      language: dir.language,
+      target: dir.target,
+      ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
       unconfirmed,
       ...(directTrans ? { initialTranslation: directTrans, initialDone: true } : {}),
     });
@@ -1688,10 +1759,12 @@ class SpeechSession {
     }
     if (this.pendingStart === null) this.pendingStart = nowTime;
     const end = Math.max(this.pendingStart, nowTime);
+    const dir = this.resolveSegmentDirection(text);
     const segment = this.emitInterimTail(this.pendingId, text, this.pendingStart, end, {
       speaker: null,
-      language: this.settings.source === 'auto' ? 'auto' : this.settings.source,
-      target: this.settings.target,
+      language: dir.language,
+      target: dir.target,
+      ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
       submitToQueue: !isDirect,
       ...(isDirect ? { liveTranslation: contaminated ? '' : (directTrans || '') } : {}),
     });
@@ -1758,6 +1831,7 @@ class SpeechSession {
     const terms = parseCustomVocabulary(this.settings.customVocabulary).slice(0, 100);
     const sourceIso = toIso6391(this.settings.source);
     const targetIso = toIso6391(this.settings.target) || 'en';
+    const twoWay = this.isTwoWay() && sourceIso && targetIso && sourceIso !== targetIso;
     const config = {
       api_key: this.keys.soniox,
       model: 'stt-rt-v6',
@@ -1767,8 +1841,12 @@ class SpeechSession {
       enable_language_identification: true,
       enable_speaker_diarization: true,
       enable_endpoint_detection: true,
-      translation: { type: 'one_way', target_language: targetIso },
-      ...(sourceIso ? { language_hints: [sourceIso] } : {}),
+      translation: twoWay
+        ? { type: 'two_way', language_a: sourceIso, language_b: targetIso }
+        : { type: 'one_way', target_language: targetIso },
+      ...(twoWay
+        ? { language_hints: [sourceIso, targetIso] }
+        : (sourceIso ? { language_hints: [sourceIso] } : {})),
       ...(terms.length ? { context: { terms } } : {}),
     };
 
@@ -1934,10 +2012,12 @@ class SpeechSession {
     if (sawAny && displayOrig) {
       const start = this.sonioxStartMs !== null ? this.offset + this.sonioxStartMs / 1000 : nowTime;
       const end = this.sonioxEndMs !== null ? Math.max(start, this.offset + this.sonioxEndMs / 1000) : Math.max(start, nowTime);
+      const dir = this.resolveSegmentDirection(displayOrig, this.sonioxLanguage);
       this.emitInterimTail(this.pendingId, displayOrig, start, end, {
         speaker: this.sonioxSpeaker,
-        language: this.sonioxLanguage || (this.settings.source === 'auto' ? 'auto' : this.settings.source),
-        target: this.settings.target,
+        language: dir.language,
+        target: dir.target,
+        ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
         submitToQueue: false,
         liveTranslation: displayTrans,
       });
@@ -1971,22 +2051,26 @@ class SpeechSession {
     this.sonioxEndMs = null;
 
     if (!orig) return;
-    const filteredOrig = filterTranscriptForSource(orig, this.settings.source);
+    const filteredOrig = this.isTwoWay()
+      ? filterTranscriptForPair(orig, this.settings.source, this.settings.target)
+      : filterTranscriptForSource(orig, this.settings.source);
     if (!filteredOrig.text) return;
+    const dir = this.resolveSegmentDirection(filteredOrig.text, language);
     const clauseId = this.pendingId;
     this.pendingId = this.nextId();
     this.commitClause(filteredOrig.text, start, end, {
       clauseId,
       speaker,
-      language,
-      target: this.settings.target,
+      language: dir.language,
+      target: dir.target,
+      ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
       unconfirmed,
       ...(trans && !filteredOrig.contaminated ? { initialTranslation: trans, initialDone: true } : {}),
     });
   }
 
   async connectDeepgram() {
-    const language = this.settings.source && this.settings.source !== 'auto' ? this.settings.source : 'multi';
+    const language = (!this.isTwoWay() && this.settings.source && this.settings.source !== 'auto') ? this.settings.source : 'multi';
     const query = new URLSearchParams({
       model: 'nova-3',
       language,
@@ -2212,6 +2296,7 @@ class SpeechSession {
       utterance,
       source: this.settings.source || 'auto',
       target: this.settings.target,
+      twoWay: this.isTwoWay(),
       provider: this.provider(),
     });
     this.pumpStt();
@@ -2236,6 +2321,7 @@ class SpeechSession {
     const controller = new AbortController();
     this.sttControllers.add(controller);
     const { id, utterance, source, target, provider } = job;
+    const twoWay = isTwoWayPair(source, target, Boolean(job.twoWay));
     const fallbackLanguage = source === 'auto' ? 'auto' : source;
     const contextSnapshot = [...this.context];
     let emittedSource = false;
@@ -2248,6 +2334,7 @@ class SpeechSession {
             result = await this.transcribeGroqFn({
               wav: utterance.wav,
               source,
+              twoWay,
               key: this.keys.groq,
               signal: controller.signal,
               fetchImpl: this.fetchImpl,
@@ -2262,13 +2349,19 @@ class SpeechSession {
           }
         }
         if (this.closed || !result?.text) return;
-        const filtered = filterTranscriptForSource(result.text, source).text;
+        const filtered = (twoWay
+          ? filterTranscriptForPair(result.text, source, target)
+          : filterTranscriptForSource(result.text, source)).text;
         if (!filtered) return;
+        const dir = twoWay
+          ? resolveTwoWayRouting(filtered, source, target, result.language)
+          : { language: result.language || fallbackLanguage, target, ambiguous: false };
         this.commitClause(filtered, utterance.start, utterance.end, {
           clauseId: id,
           speaker: null,
-          language: result.language || fallbackLanguage,
-          target,
+          language: dir.language,
+          target: dir.target,
+          ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
           contextSnapshot,
         });
         return;
@@ -2277,6 +2370,7 @@ class SpeechSession {
       let lastText = '';
       let lastTrans = '';
       let lastLang = fallbackLanguage;
+      let lastTarget = target;
 
       const primaryModel = this.settings.model || DEFAULT_GEMINI_MODEL;
       let finalResult;
@@ -2289,6 +2383,7 @@ class SpeechSession {
             wav: utterance.wav,
             source,
             target,
+            twoWay,
             context: contextSnapshot,
             model: attemptModel,
             key: this.keys.gemini,
@@ -2297,15 +2392,22 @@ class SpeechSession {
             onUpdate: state => {
               if (this.closed || state.empty) return;
               if (state.text && (state.text !== lastText || state.language !== lastLang)) {
-                const filteredText = filterTranscriptForSource(state.text, source).text;
+                const filteredText = (twoWay
+                  ? filterTranscriptForPair(state.text, source, target)
+                  : filterTranscriptForSource(state.text, source)).text;
                 if (filteredText) {
+                  const dir = twoWay
+                    ? resolveTwoWayRouting(filteredText, source, target, state.language || lastLang)
+                    : { language: state.language || lastLang, target, ambiguous: false };
                   emittedSource = true;
                   lastText = state.text;
-                  lastLang = state.language || lastLang;
+                  lastLang = dir.language;
+                  lastTarget = dir.target;
                   this.emitInterimTail(id, filteredText, utterance.start, utterance.end, {
                     speaker: null,
                     language: lastLang,
-                    target,
+                    target: lastTarget,
+                    ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
                     submitToQueue: false,
                   });
                 }
@@ -2321,7 +2423,7 @@ class SpeechSession {
                     streaming: true,
                   });
                 } else {
-                  this.emit({ type: 'translation', id, text: lastTrans, target, done: false });
+                  this.emit({ type: 'translation', id, text: lastTrans, target: lastTarget, done: false });
                 }
               }
             },
@@ -2341,17 +2443,23 @@ class SpeechSession {
         return;
       }
 
-      const filteredFinal = filterTranscriptForSource(finalResult.text, source);
+      const filteredFinal = twoWay
+        ? filterTranscriptForPair(finalResult.text, source, target)
+        : filterTranscriptForSource(finalResult.text, source);
       if (!filteredFinal.text) {
         this.clearActiveLiveTail(id);
         return;
       }
+      const dir = twoWay
+        ? resolveTwoWayRouting(filteredFinal.text, source, target, finalResult.language || lastLang)
+        : { language: finalResult.language || lastLang, target, ambiguous: false };
 
       this.commitClause(filteredFinal.text, utterance.start, utterance.end, {
         clauseId: id,
         speaker: null,
-        language: finalResult.language || lastLang,
-        target,
+        language: dir.language,
+        target: dir.target,
+        ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
         ...(!filteredFinal.contaminated && finalResult.translation
           ? { initialTranslation: finalResult.translation, initialDone: true }
           : {}),
@@ -2388,11 +2496,17 @@ class SpeechSession {
         const group = groups[index];
         const start = this.offset + (group.start || message.start || 0);
         const end = this.offset + (group.end || ((message.start || 0) + (message.duration || 0)) || 0);
-        this.commitClause(group.text, start, end, {
+        const text = this.isTwoWay()
+          ? filterTranscriptForPair(group.text, this.settings.source, this.settings.target).text
+          : group.text;
+        if (!text) continue;
+        const dir = this.resolveSegmentDirection(text, group.language);
+        this.commitClause(text, start, end, {
           clauseId: index === 0 ? this.pendingId : this.nextId(),
           speaker: group.speaker,
-          language: group.language,
-          target: this.settings.target,
+          language: dir.language,
+          target: dir.target,
+          ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
         });
       }
       this.pendingId = this.nextId();
@@ -2403,10 +2517,17 @@ class SpeechSession {
       const group = groups[0];
       const start = this.offset + (message.start || 0);
       const end = this.offset + ((message.start || 0) + (message.duration || 0));
-      const segment = this.emitInterimTail(this.pendingId, alt.transcript.trim(), start, end, {
+      const rawText = alt.transcript.trim();
+      const text = this.isTwoWay()
+        ? filterTranscriptForPair(rawText, this.settings.source, this.settings.target).text
+        : rawText;
+      if (!text) return;
+      const dir = this.resolveSegmentDirection(text, group.language);
+      const segment = this.emitInterimTail(this.pendingId, text, start, end, {
         speaker: group.speaker,
-        language: group.language,
-        target: this.settings.target,
+        language: dir.language,
+        target: dir.target,
+        ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
         submitToQueue: true,
       });
       if (!segment) return;
@@ -2427,6 +2548,7 @@ class SpeechSession {
       speaker: pending.speaker ?? null,
       language: pending.language,
       target: pending.target || this.settings.target,
+      ...(pending.twoWayAmbiguous ? { twoWayAmbiguous: true } : {}),
       unconfirmed,
     });
   }
@@ -2434,7 +2556,7 @@ class SpeechSession {
   flush() {
     if (this.stopping || this.closed) return;
     this.sealActiveParagraph(true);
-    if (this.provider() === 'gemini-live') {
+    if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
       if (this.socket?.readyState === WS_OPEN) {
         this.socket.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
       }
@@ -2535,114 +2657,50 @@ class SpeechSession {
   }
 
   async setTarget(target) {
-    if (this.settings.target === target) return;
-    this.flushPendingOrphan(true);
-    this.sealActiveParagraph(true);
-    this.settings.target = target;
-    if (this.provider() === 'gemini-live-translate' && !this.stopping && !this.closed) {
-      if (this.paused) this.liveNeedsReconnect = true;
-      else if (this.socket || this.reconnecting) await this.reconnectGeminiLive();
-    } else if (this.provider() === 'soniox' && !this.stopping && !this.closed) {
-      if (this.paused) this.liveNeedsReconnect = true;
-      else if (this.socket || this.reconnecting) await this.reconnectSoniox();
-    }
+    return this.setLanguages(this.settings.source, target, this.settings.twoWay);
   }
 
   async setSource(source) {
-    if (this.settings.source === source) return;
-    this.flushPendingOrphan(true);
-    this.sealActiveParagraph(true);
-    this.recentLiveCommitted = [];
-    if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
-      this.settings.source = source;
-      if (!this.liveMinimalSetup && !this.stopping && !this.closed) {
-        if (this.paused) {
-          this.liveNeedsReconnect = true;
-        } else if (this.socket || this.reconnecting) {
-          await this.reconnectGeminiLive();
-        }
-      }
-      return;
-    }
-    if (this.provider() === 'soniox') {
-      this.settings.source = source;
-      if (!this.stopping && !this.closed && (this.socket || this.reconnecting)) {
-        if (this.paused) this.liveNeedsReconnect = true;
-        else await this.reconnectSoniox();
-      }
-      return;
-    }
-    if (this.provider() !== 'deepgram') {
-      this.vad?.flush();
-      this.settings.source = source;
-      return;
-    }
-
-    this.settings.source = source;
-    if (!this.socket || this.stopping || this.closed) return;
-
-    this.reconnecting = true;
-    const oldSocket = this.socket;
-    this.socket = null;
-    clearInterval(this.keepAlive);
-    clearTimeout(this.closeTimer);
-    this.finishInterim(false);
-    this.offset = Math.max(this.offset, this.maxEndTime);
-
-    this.cancelPendingConnect(oldSocket, 'Deepgram connection superseded.');
-    oldSocket.removeAllListeners();
-    try {
-      if (oldSocket.readyState === WS_OPEN) {
-        oldSocket.send(JSON.stringify({ type: 'CloseStream' }));
-        oldSocket.close();
-      } else {
-        oldSocket.terminate();
-      }
-    } catch {
-      oldSocket.terminate?.();
-    }
-
-    if (this.closed || this.stopping) {
-      this.reconnecting = false;
-      return;
-    }
-
-    try {
-      await this.connectDeepgram();
-      this.reconnecting = false;
-    } catch (error) {
-      this.reconnecting = false;
-      if (this.closed || this.stopping) {
-        if (!this.closed) {
-          this.closed = true;
-          this.emit({ type: 'stopped', unexpected: false, message: '' });
-        }
-        return;
-      }
-      if (!this.closed) {
-        this.closed = true;
-        this.emit({ type: 'stopped', unexpected: true, message: error.message });
-      }
-      throw error;
-    }
+    return this.setLanguages(source, this.settings.target, this.settings.twoWay);
   }
 
-  async setLanguages(source, target) {
+  async setTwoWay(twoWay) {
+    return this.setLanguages(this.settings.source, this.settings.target, Boolean(twoWay));
+  }
+
+  async setLanguages(source, target, twoWay = this.settings.twoWay) {
     const nextSource = source || this.settings.source;
     const nextTarget = target || this.settings.target;
+    const nextTwoWay = isTwoWayPair(nextSource, nextTarget, Boolean(twoWay));
+    const prevTwoWay = this.isTwoWay();
+    const prevProvider = this.provider();
     const sourceChanged = this.settings.source !== nextSource;
     const targetChanged = this.settings.target !== nextTarget;
-    if (!sourceChanged && !targetChanged) return;
+    const twoWayChanged = prevTwoWay !== nextTwoWay || Boolean(this.settings.twoWay) !== Boolean(twoWay);
+    if (!sourceChanged && !targetChanged && !twoWayChanged) return;
+
     this.flushPendingOrphan(true);
     this.sealActiveParagraph(true);
-    if (sourceChanged) this.recentLiveCommitted = [];
+    if (sourceChanged || twoWayChanged || (nextTwoWay && targetChanged)) this.recentLiveCommitted = [];
+
     this.settings.source = nextSource;
     this.settings.target = nextTarget;
-    if (this.provider() === 'gemini-live-translate' || this.provider() === 'gemini-live') {
+    this.settings.twoWay = nextTwoWay;
+    const nextProvider = this.provider();
+    const providerChanged = prevProvider !== nextProvider;
+
+    if (twoWayChanged || providerChanged || (nextTwoWay && (sourceChanged || targetChanged))) {
+      this.liveSetupTier = 0;
+      this.liveMinimalSetup = false;
+    }
+
+    if (nextProvider === 'gemini-live-translate' || nextProvider === 'gemini-live') {
       if (!this.stopping && !this.closed && (this.socket || this.reconnecting)) {
-        const needReconnect = this.provider() === 'gemini-live-translate'
-          ? (sourceChanged || targetChanged)
-          : (sourceChanged && !this.liveMinimalSetup);
+        const needReconnect = providerChanged
+          || twoWayChanged
+          || nextProvider === 'gemini-live-translate'
+          || (nextTwoWay && (sourceChanged || targetChanged))
+          || (sourceChanged && !this.liveMinimalSetup);
         if (needReconnect) {
           if (this.paused) this.liveNeedsReconnect = true;
           else await this.reconnectGeminiLive();
@@ -2650,21 +2708,64 @@ class SpeechSession {
       }
       return;
     }
-    if (this.provider() === 'soniox') {
+    if (nextProvider === 'soniox') {
       if (!this.stopping && !this.closed && (this.socket || this.reconnecting)) {
         if (this.paused) this.liveNeedsReconnect = true;
         else await this.reconnectSoniox();
       }
       return;
     }
-    if (this.provider() === 'deepgram') {
-      if (sourceChanged && this.socket && !this.stopping && !this.closed) {
-        this.settings.source = '';
-        await this.setSource(nextSource);
+    if (nextProvider === 'deepgram') {
+      if ((sourceChanged || twoWayChanged || (nextTwoWay && targetChanged)) && this.socket && !this.stopping && !this.closed) {
+        if (this.paused) {
+          this.liveNeedsReconnect = true;
+          return;
+        }
+        this.reconnecting = true;
+        const oldSocket = this.socket;
+        this.socket = null;
+        clearInterval(this.keepAlive);
+        clearTimeout(this.closeTimer);
+        this.finishInterim(false);
+        this.offset = Math.max(this.offset, this.maxEndTime);
+        this.cancelPendingConnect(oldSocket, 'Deepgram connection superseded.');
+        oldSocket.removeAllListeners();
+        try {
+          if (oldSocket.readyState === WS_OPEN) {
+            oldSocket.send(JSON.stringify({ type: 'CloseStream' }));
+            oldSocket.close();
+          } else {
+            oldSocket.terminate();
+          }
+        } catch {
+          oldSocket.terminate?.();
+        }
+        if (this.closed || this.stopping) {
+          this.reconnecting = false;
+          return;
+        }
+        try {
+          await this.connectDeepgram();
+          this.reconnecting = false;
+        } catch (error) {
+          this.reconnecting = false;
+          if (this.closed || this.stopping) {
+            if (!this.closed) {
+              this.closed = true;
+              this.emit({ type: 'stopped', unexpected: false, message: '' });
+            }
+            return;
+          }
+          if (!this.closed) {
+            this.closed = true;
+            this.emit({ type: 'stopped', unexpected: true, message: error.message });
+          }
+          throw error;
+        }
       }
       return;
     }
-    if (sourceChanged) this.vad?.flush();
+    if (sourceChanged || twoWayChanged) this.vad?.flush();
   }
 
   retry(id) {
@@ -2681,7 +2782,11 @@ class SpeechSession {
       }
       para.liveText = '';
       para.liveTranslation = '';
-      para.target = this.settings.target;
+      const dir = this.isTwoWay()
+        ? this.resolveSegmentDirection(fullText, para.language)
+        : { language: para.language, target: this.settings.target, ambiguous: false };
+      para.language = dir.language;
+      para.target = dir.target;
       para.clauses = [{
         clauseId: para.id,
         text: fullText,
@@ -2695,14 +2800,24 @@ class SpeechSession {
       this.clauseToParagraph.set(para.id, para);
       const segment = this.buildParagraphSegment(para, false);
       this.emit({ type: 'segment', segment });
-      this.queue.submit(segment, []);
+      this.queue.submit({
+        ...segment,
+        ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
+      }, []);
       return;
     }
     const segment = this.records.get(id);
     if (segment) {
-      segment.target = this.settings.target;
+      const dir = this.isTwoWay()
+        ? this.resolveSegmentDirection(segment.text, segment.language)
+        : { language: segment.language, target: this.settings.target, ambiguous: false };
+      segment.language = dir.language;
+      segment.target = dir.target;
       this.emit({ type: 'segment', segment });
-      this.queue.submit(segment, []);
+      this.queue.submit({
+        ...segment,
+        ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
+      }, []);
     }
   }
 
