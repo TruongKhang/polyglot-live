@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { LANGUAGES, SUMMARY_LEVELS, DEFAULT_SUMMARY_LEVEL, normalizeSummaryLevel } = require('./core.cjs');
+const { LANGUAGES, SUMMARY_LEVELS, DEFAULT_SUMMARY_LEVEL, normalizeSummaryLevel, isTwoWayPair } = require('./core.cjs');
 const { normalizeAudioMeta } = require('./audio-store.cjs');
 
 let idSequence = 0;
@@ -137,6 +137,7 @@ function sanitizeConversation(input = {}) {
     : makeConversationId();
   const source = input.source === 'auto' || Object.hasOwn(LANGUAGES, input.source) ? input.source : 'auto';
   const target = Object.hasOwn(LANGUAGES, input.target) ? input.target : 'en';
+  const twoWay = isTwoWayPair(source, target, Boolean(input.twoWay));
   const rawSegments = Array.isArray(input.segments) ? input.segments.slice(0, 5000) : [];
   const segments = [];
   for (const item of rawSegments) {
@@ -172,6 +173,7 @@ function sanitizeConversation(input = {}) {
     duration: Number.isFinite(input.duration) && input.duration >= 0 ? input.duration : 0,
     source,
     target,
+    twoWay,
     segments,
     originalSegments,
     originalDuration,
@@ -236,6 +238,7 @@ class HistoryStore {
           duration: item.duration,
           source: item.source,
           target: item.target,
+          twoWay: Boolean(item.twoWay),
           captionCount: item.captionCount,
           speakerCount: item.speakerCount,
           summaryStatus: readyFallback ? 'ready' : item.summary.status,
@@ -335,10 +338,17 @@ class HistoryStore {
       : (!existing.audioRefined && existing.segments.length > 0 ? (existing.duration || 0) : 0);
     const activeLevel = normalizeSummaryLevel(meta.summaryLevel || existing.summary?.level || DEFAULT_SUMMARY_LEVEL);
     const resetSummary = sanitizeSummary({ level: activeLevel, status: 'pending', levels: {} });
+    const nextSource = meta.source === 'auto' || Object.hasOwn(LANGUAGES, meta.source) ? meta.source : existing.source;
+    const nextTwoWay = isTwoWayPair(
+      nextSource,
+      target,
+      meta.twoWay !== undefined ? Boolean(meta.twoWay) : Boolean(existing.twoWay),
+    );
     const updated = {
       ...existing,
-      source: meta.source === 'auto' || Object.hasOwn(LANGUAGES, meta.source) ? meta.source : existing.source,
+      source: nextSource,
       target,
+      twoWay: nextTwoWay,
       duration: nextDuration,
       segments,
       originalSegments,

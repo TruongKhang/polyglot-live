@@ -160,7 +160,7 @@ test('iPhone 13-17 portrait and landscape viewport layout, safe-areas, and dialo
       await session.waitFor('!document.getElementById("live-view").hidden');
       await assertLayoutHealthy(session, `${vp.name} [Live]`, [
         '#sidebar-toggle', '#pin-button', '#export-format', '#export-button',
-        '#source-language', '#swap-languages', '#target-language', '#focus-button', '#record-button',
+        '#source-language', '#swap-languages', '#target-language', '#two-way-button', '#focus-button', '#record-button',
       ]);
 
       // 2. Presentation view
@@ -168,7 +168,7 @@ test('iPhone 13-17 portrait and landscape viewport layout, safe-areas, and dialo
       await session.waitFor('document.body.classList.contains("presentation")');
       await assertLayoutHealthy(session, `${vp.name} [Presentation]`, [
         '#sidebar-toggle', '#pin-button', '#source-language', '#swap-languages',
-        '#target-language', '#focus-button', '#record-button',
+        '#target-language', '#two-way-button', '#focus-button', '#record-button',
       ]);
       const sourceHidden = await session.eval(`(() => {
         const el = document.querySelector('#transcript .source-cell');

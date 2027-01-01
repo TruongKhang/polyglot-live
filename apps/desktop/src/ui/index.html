@@ -83,18 +83,21 @@
           <div class="language-controls">
             <div class="target-control language-select-group">
               <span class="target-icon"><svg><use href="#i-mic"/></svg></span>
-              <div><label for="source-language">SPOKEN LANGUAGE</label><select id="source-language"><option value="auto">Auto-detect</option></select></div>
+              <div><label id="source-language-label" for="source-language">SPOKEN LANGUAGE</label><select id="source-language"><option value="auto">Auto-detect</option></select></div>
             </div>
             <button id="swap-languages" class="icon-button swap-button" type="button" title="Swap spoken and target languages" aria-label="Swap spoken and target languages" disabled><svg><use href="#i-swap"/></svg></button>
             <div class="target-control language-select-group">
               <span class="target-icon"><svg><use href="#i-globe"/></svg></span>
-              <div><label for="target-language">TRANSLATE INTO</label><select id="target-language" aria-describedby="target-hint"><option value="en">English</option></select></div>
+              <div><label id="target-language-label" for="target-language">TRANSLATE INTO</label><select id="target-language" aria-describedby="target-hint"><option value="en">English</option></select></div>
             </div>
             <span class="target-hint" id="target-hint">Applies to new captions</span>
           </div>
-          <button id="focus-button" class="button quiet" aria-pressed="false"><svg><use href="#i-focus"/></svg><span>Presentation view</span></button>
+          <div class="toolbar-actions">
+            <button id="two-way-button" class="button quiet two-way-button" type="button" aria-pressed="false" title="Automatically switch both ways between Language A and Language B"><svg><use href="#i-swap"/></svg><span>Auto two-way</span></button>
+            <button id="focus-button" class="button quiet" aria-pressed="false"><svg><use href="#i-focus"/></svg><span>Presentation view</span></button>
+          </div>
         </div>
-        <div class="column-headings"><div>ORIGINAL SPEECH <span id="source-label">Auto-detect</span></div><div><svg><use href="#i-arrow"/></svg>TRANSLATION <span id="target-label">English</span></div></div>
+        <div class="column-headings"><div><span class="col-heading-title" id="orig-col-heading">ORIGINAL SPEECH</span> <span id="source-label">Auto-detect</span></div><div><svg><use href="#i-arrow"/></svg><span class="col-heading-title" id="trans-col-heading">TRANSLATION</span> <span id="target-label">English</span></div></div>
         <div class="transcript-scroll" id="transcript-scroll">
           <div class="empty-state" id="empty-state">
             <div class="language-floating pill-one">Hello</div><div class="language-floating pill-two">안녕하세요</div><div class="language-floating pill-three">Xin chào</div>
@@ -346,6 +349,7 @@
       <textarea id="custom-vocabulary" rows="2" spellcheck="false" placeholder="e.g. Kubernetes, sprint planning, 번호판, Polyglot Live"></textarea>
       <p class="field-hint">Helps speech recognition and translation keep domain terms, acronyms, and names accurate.</p>
 
+      <label class="checkbox-label"><input id="two-way-setting" type="checkbox"><span>Auto two-way bilingual mode (automatically switch between Language A and Language B)</span></label>
       <label class="checkbox-label"><input id="refine-context" type="checkbox"><span>Gradually refine previous captions as new context arrives</span></label>
       <label class="checkbox-label"><input id="remember-keys" type="checkbox"><span>Remember API keys with Windows encryption</span></label>
 
@@ -386,6 +390,7 @@
       <div><label class="settings-label" for="new-source-language">Spoken language</label><select id="new-source-language"><option value="auto">Auto-detect</option></select></div>
       <div><label class="settings-label" for="new-target-language">Translate into</label><select id="new-target-language"><option value="en">English</option></select></div>
     </div>
+    <label class="checkbox-label new-two-way-label"><input id="new-two-way" type="checkbox"><span>Auto two-way bilingual mode (Language A ↔ Language B)</span></label>
     <div class="dialog-actions"><button class="button secondary" id="cancel-new">Cancel</button><button class="button primary" id="confirm-new">Start fresh</button></div>
   </dialog>
 </body>

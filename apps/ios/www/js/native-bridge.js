@@ -9,6 +9,8 @@ import {
   GEMINI_LIVE_STT_MODEL,
   GEMINI_LIVE_TRANSLATE_MODEL,
   ModelHealthTracker,
+  isTwoWayPair,
+  resolveTwoWayRouting,
   translationModelForAttempt,
   normalizeSettings,
   exportTranscript,
@@ -389,16 +391,24 @@ export function createPolyglotBridge(options = {}) {
   };
 
   const makeRetryQueue = () => new TranslationQueue(
-    job => translate({
-      ...job,
-      source: settings.source,
-      refineContext: false,
-      customVocabulary: settings.customVocabulary,
-      model: translationModelForAttempt(settings.model, job.attempt || 0),
-      timeoutMs: (job.attempt || 0) === 0 ? 6000 : 8000,
-      key: keys.gemini,
-      fetchImpl,
-    }),
+    job => {
+      const twoWay = isTwoWayPair(settings.source, settings.target, Boolean(settings.twoWay));
+      return translate({
+        ...job,
+        source: twoWay ? (job.language || settings.source) : settings.source,
+        ...(twoWay ? {
+          twoWay: true,
+          twoWayPair: [settings.source, settings.target],
+          twoWayAmbiguous: Boolean(job.twoWayAmbiguous),
+        } : {}),
+        refineContext: false,
+        customVocabulary: settings.customVocabulary,
+        model: translationModelForAttempt(settings.model, job.attempt || 0),
+        timeoutMs: (job.attempt || 0) === 0 ? 6000 : 8000,
+        key: keys.gemini,
+        fetchImpl,
+      });
+    },
     emit,
     2,
     { maxActiveFinal: 2, maxRateLimitRetries: 3, usesModelFallback: true, fallbackRetryMs: 250 },
@@ -1060,6 +1070,7 @@ export function createPolyglotBridge(options = {}) {
       await ensureInitialized();
       if (!Object.hasOwn(LANGUAGES, target)) throw new Error('Invalid target language.');
       settings.target = target;
+      settings.twoWay = isTwoWayPair(settings.source, settings.target, Boolean(settings.twoWay));
       persistNonSecretSettings();
       await speech?.setTarget(target);
       return true;
@@ -1069,9 +1080,22 @@ export function createPolyglotBridge(options = {}) {
       await ensureInitialized();
       if (source !== 'auto' && !Object.hasOwn(LANGUAGES, source)) throw new Error('Invalid spoken language.');
       settings.source = source;
+      settings.twoWay = isTwoWayPair(settings.source, settings.target, Boolean(settings.twoWay));
       persistNonSecretSettings();
       await speech?.setSource(source);
       return true;
+    },
+
+    async setTwoWay(twoWay) {
+      await ensureInitialized();
+      const requested = Boolean(twoWay);
+      if (requested && !isTwoWayPair(settings.source, settings.target, true)) {
+        throw new Error('Choose two different spoken languages to enable Auto two-way mode.');
+      }
+      settings.twoWay = requested;
+      persistNonSecretSettings();
+      await speech?.setTwoWay(requested);
+      return { source: settings.source, target: settings.target, twoWay: settings.twoWay };
     },
 
     async setLanguages(input) {
@@ -1080,11 +1104,13 @@ export function createPolyglotBridge(options = {}) {
       const target = input?.target;
       if (source !== 'auto' && !Object.hasOwn(LANGUAGES, source)) throw new Error('Invalid spoken language.');
       if (!Object.hasOwn(LANGUAGES, target)) throw new Error('Invalid target language.');
+      const nextTwoWay = input?.twoWay !== undefined ? Boolean(input.twoWay) : Boolean(settings.twoWay);
       settings.source = source;
       settings.target = target;
+      settings.twoWay = isTwoWayPair(source, target, nextTwoWay);
       persistNonSecretSettings();
-      await speech?.setLanguages(source, target);
-      return { source: settings.source, target: settings.target };
+      await speech?.setLanguages(source, target, settings.twoWay);
+      return { source: settings.source, target: settings.target, twoWay: settings.twoWay };
     },
 
     async setNoiseMode(mode) {
@@ -1100,7 +1126,16 @@ export function createPolyglotBridge(options = {}) {
       if (!keys.gemini) throw new Error('Add your Gemini API key in Connection settings.');
       const previous = typeof id === 'string' ? segmentsById.get(id) : null;
       if (!previous) throw new Error('This caption is not available for retry.');
-      const segment = { ...previous, target: settings.target };
+      const twoWay = isTwoWayPair(settings.source, settings.target, Boolean(settings.twoWay));
+      const dir = twoWay
+        ? resolveTwoWayRouting(previous.text, settings.source, settings.target, previous.language)
+        : { language: previous.language, target: settings.target, ambiguous: false };
+      const segment = {
+        ...previous,
+        language: dir.language,
+        target: dir.target,
+        ...(dir.ambiguous ? { twoWayAmbiguous: true } : {}),
+      };
       speech?.queue?.cancel(id);
       emit({ type: 'segment', segment });
       retryQueue.submit(segment, []);
@@ -1376,6 +1411,11 @@ export function createPolyglotBridge(options = {}) {
 
       const source = (input?.source === 'auto' || Object.hasOwn(LANGUAGES, input?.source)) ? input.source : record.source;
       const target = Object.hasOwn(LANGUAGES, input?.target) ? input.target : record.target;
+      const twoWay = isTwoWayPair(
+        source,
+        target,
+        input?.twoWay !== undefined ? Boolean(input.twoWay) : Boolean(record.twoWay),
+      );
       const model = settings.polishModel || settings.model || DEFAULT_POLISH_MODEL;
       const fallbackModels = [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))];
 
@@ -1385,6 +1425,7 @@ export function createPolyglotBridge(options = {}) {
         chunks,
         source,
         target,
+        twoWay,
         customVocabulary: settings.customVocabulary,
         model,
         fallbackModels,
@@ -1408,6 +1449,7 @@ export function createPolyglotBridge(options = {}) {
       const updated = await historyStore.updateSegments(id, result.segments, {
         source,
         target,
+        twoWay,
         duration: nextDuration,
         summaryLevel: settings.summaryLevel || DEFAULT_SUMMARY_LEVEL,
       });
@@ -1450,6 +1492,11 @@ export function createPolyglotBridge(options = {}) {
       const mimeType = typeof input.mimeType === 'string' ? input.mimeType : 'audio/wav';
       const source = (input.source === 'auto' || Object.hasOwn(LANGUAGES, input.source)) ? input.source : settings.source;
       const target = Object.hasOwn(LANGUAGES, input.target) ? input.target : settings.target;
+      const twoWay = isTwoWayPair(
+        source,
+        target,
+        input.twoWay !== undefined ? Boolean(input.twoWay) : Boolean(settings.twoWay),
+      );
       const durationSec = Number.isFinite(input.durationSec) && input.durationSec >= 0 ? input.durationSec : 0;
       const rand = Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0');
       const id = `conv-${Date.now()}-${rand}`;
@@ -1485,6 +1532,7 @@ export function createPolyglotBridge(options = {}) {
           chunks,
           source,
           target,
+          twoWay,
           customVocabulary: settings.customVocabulary,
           model,
           fallbackModels,
@@ -1507,6 +1555,7 @@ export function createPolyglotBridge(options = {}) {
           duration: nextDuration,
           source,
           target,
+          twoWay,
           segments: result.segments,
           audio: audioMeta,
           audioRefined: true,

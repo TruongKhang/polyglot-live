@@ -187,9 +187,26 @@ function setStatus(text) {
   $('feed-status').append(dot, document.createTextNode(text));
 }
 
+function isTwoWayActive(src = config?.source, dst = config?.target, flag = config?.twoWay) {
+  return Boolean(flag && src && src !== 'auto' && dst && src !== dst);
+}
+
 function updateSwapState() {
   const canSwap = Boolean(config && config.source !== 'auto' && config.source !== config.target && !starting && !stopping);
   $('swap-languages').disabled = !canSwap;
+  const twoWayBtn = $('two-way-button');
+  if (twoWayBtn) {
+    const active = isTwoWayActive();
+    twoWayBtn.disabled = !canSwap;
+    twoWayBtn.classList.toggle('active', active);
+    twoWayBtn.setAttribute('aria-pressed', String(active));
+    twoWayBtn.querySelector('span').textContent = active ? 'Two-way on' : 'Auto two-way';
+    twoWayBtn.title = !canSwap && (config?.source === 'auto' || config?.source === config?.target)
+      ? 'Choose two different languages first to enable Auto two-way mode'
+      : (active
+        ? `Auto two-way active (${config.languages[config.source]} ↔ ${config.languages[config.target]})`
+        : 'Automatically switch both ways between Language A and Language B');
+  }
 }
 
 function showView(view) {
@@ -463,8 +480,16 @@ function refreshConfig() {
   $('target-language').value = config.target;
   $('new-source-language').value = config.source;
   $('new-target-language').value = config.target;
-  $('source-label').textContent = config.source === 'auto' ? 'Auto-detect' : (config.languages[config.source] || config.source);
-  $('target-label').textContent = config.languages[config.target] || config.target;
+  const twoWay = isTwoWayActive();
+  const srcLabel = config.source === 'auto' ? 'Auto-detect' : (config.languages[config.source] || config.source);
+  const dstLabel = config.languages[config.target] || config.target;
+  if ($('source-language-label')) $('source-language-label').textContent = twoWay ? 'LANGUAGE A' : 'SPOKEN LANGUAGE';
+  if ($('target-language-label')) $('target-language-label').textContent = twoWay ? 'LANGUAGE B' : 'TRANSLATE INTO';
+  if ($('orig-col-heading')) $('orig-col-heading').textContent = twoWay ? 'SPOKEN (A OR B)' : 'ORIGINAL SPEECH';
+  if ($('trans-col-heading')) $('trans-col-heading').textContent = twoWay ? 'AUTO-TRANSLATION' : 'TRANSLATION';
+  if ($('target-hint')) $('target-hint').textContent = twoWay ? 'Auto-switching both ways' : 'Applies to new captions';
+  $('source-label').textContent = twoWay ? `${srcLabel} ↔ ${dstLabel}` : srcLabel;
+  $('target-label').textContent = twoWay ? 'Auto-switched' : dstLabel;
   updateSwapState();
 }
 
@@ -1088,11 +1113,12 @@ async function waitForPendingTranslations(maxWaitMs = 10000) {
   }
 }
 
-function buildFallbackTitle(sourceCode, targetCode, whenIso) {
+function buildFallbackTitle(sourceCode, targetCode, whenIso, twoWay = false) {
   const srcLabel = sourceCode === 'auto' ? 'Auto-detect' : (config.languages[sourceCode] || sourceCode);
   const dstLabel = config.languages[targetCode] || targetCode;
+  const arrow = twoWay ? '↔' : '→';
   const datePart = formatShortDate(whenIso);
-  return datePart ? `${srcLabel} → ${dstLabel} · ${datePart}` : `${srcLabel} → ${dstLabel}`;
+  return datePart ? `${srcLabel} ${arrow} ${dstLabel} · ${datePart}` : `${srcLabel} ${arrow} ${dstLabel}`;
 }
 
 async function endConversation() {
@@ -1119,15 +1145,17 @@ async function endConversation() {
 
   const endedIso = new Date().toISOString();
   const totalDuration = Math.max(elapsed, ...segments.map(s => s.end || 0));
+  const twoWay = isTwoWayActive();
 
   try {
     const saved = await api.saveHistory({
-      title: buildFallbackTitle(config.source, config.target, startedIso),
+      title: buildFallbackTitle(config.source, config.target, startedIso, twoWay),
       createdAt: startedIso,
       endedAt: endedIso,
       duration: totalDuration,
       source: config.source,
       target: config.target,
+      twoWay,
       segments,
       summary: { status: 'pending' },
     });
@@ -1283,9 +1311,10 @@ function renderSummary(record, preferredLevel) {
   meta.replaceChildren();
   const srcLabel = record.source === 'auto' ? 'Auto-detect' : (config.languages[record.source] || record.source);
   const dstLabel = config.languages[record.target] || record.target;
+  const pairArrow = record.twoWay ? '↔' : '→';
   const pills = [
     formatShortDate(record.endedAt || record.createdAt),
-    `${srcLabel} → ${dstLabel}`,
+    `${srcLabel} ${pairArrow} ${dstLabel}`,
     formatTime(record.duration || 0),
     `${record.captionCount} captions`,
     ...(record.speakerCount ? [`${record.speakerCount} speakers`] : []),
@@ -1523,6 +1552,7 @@ async function improveSummaryFromAudio() {
       id: targetId,
       source: activeSummary.source,
       target: activeSummary.target,
+      twoWay: Boolean(activeSummary.twoWay),
       chunks,
     });
     if (activeSummary?.id === targetId && updated) {
@@ -1567,6 +1597,7 @@ async function handleImportAudioFile(file) {
       durationSec: decoded.durationSec,
       source: config.source,
       target: config.target,
+      twoWay: isTwoWayActive(),
       chunks: decoded.chunks,
     });
     await refreshHistoryList();
@@ -1624,7 +1655,8 @@ function renderHistoryList() {
     meta.className = 'history-card-meta';
     const srcLabel = item.source === 'auto' ? 'Auto-detect' : (config.languages[item.source] || item.source);
     const dstLabel = config.languages[item.target] || item.target;
-    for (const label of [formatShortDate(item.endedAt || item.createdAt), `${srcLabel} → ${dstLabel}`, formatTime(item.duration || 0), `${item.captionCount} captions`].filter(Boolean)) {
+    const pairArrow = item.twoWay ? '↔' : '→';
+    for (const label of [formatShortDate(item.endedAt || item.createdAt), `${srcLabel} ${pairArrow} ${dstLabel}`, formatTime(item.duration || 0), `${item.captionCount} captions`].filter(Boolean)) {
       const pill = document.createElement('span');
       pill.className = 'meta-pill';
       pill.textContent = label;
@@ -1723,6 +1755,11 @@ function openSettings() {
   if ($('summary-level')) $('summary-level').value = normalizeSummaryLevelUI(config.summaryLevel);
   $('noise-mode').value = config.noiseMode || 'voice-focus';
   if ($('custom-vocabulary')) $('custom-vocabulary').value = config.customVocabulary || '';
+  if ($('two-way-setting')) {
+    const canTwoWay = config.source !== 'auto' && config.source !== config.target;
+    $('two-way-setting').disabled = !canTwoWay;
+    $('two-way-setting').checked = canTwoWay && Boolean(config.twoWay);
+  }
   $('refine-context').checked = config.refineContext !== false;
   if ($('drive-client-id')) $('drive-client-id').value = config.googleDriveClientId || '';
   if ($('drive-client-secret')) {
@@ -1750,9 +1787,12 @@ async function openSettingsFromToolbar() {
 }
 
 async function saveSettings() {
+  const srcVal = $('source-language').value;
+  const dstVal = $('target-language').value;
   config = await api.saveSettings({
-    source: $('source-language').value,
-    target: $('target-language').value,
+    source: srcVal,
+    target: dstVal,
+    twoWay: Boolean($('two-way-setting')?.checked && srcVal !== 'auto' && srcVal !== dstVal),
     sttProvider: $('stt-provider').value,
     model: $('gemini-model').value.trim(),
     polishModel: $('gemini-polish-model').value.trim(),
@@ -1783,10 +1823,24 @@ function settingsError(error) {
   $('settings-status').classList.add('error');
 }
 
+function syncNewTwoWayCheckbox() {
+  const box = $('new-two-way');
+  if (!box) return;
+  const srcVal = $('new-source-language').value;
+  const dstVal = $('new-target-language').value;
+  const canTwoWay = srcVal !== 'auto' && srcVal !== dstVal;
+  box.disabled = !canTwoWay;
+  if (!canTwoWay) box.checked = false;
+}
+
 function startNewConversationFlow() {
   if (starting || stopping) return;
   $('new-source-language').value = config.source;
   $('new-target-language').value = config.target;
+  if ($('new-two-way')) {
+    $('new-two-way').checked = isTwoWayActive();
+    syncNewTwoWayCheckbox();
+  }
   $('new-dialog').showModal();
 }
 
@@ -2048,9 +2102,9 @@ $('source-language').addEventListener('change', async event => {
   try {
     await api.setSource(nextSource);
     config.source = nextSource;
+    config.twoWay = isTwoWayActive(config.source, config.target, config.twoWay);
+    refreshConfig();
     const label = nextSource === 'auto' ? 'Auto-detect' : config.languages[nextSource];
-    $('source-label').textContent = label;
-    updateSwapState();
     toast(`Spoken language set to ${label}.`);
   } catch (error) {
     event.target.value = config.source;
@@ -2062,11 +2116,30 @@ $('target-language').addEventListener('change', async event => {
   try {
     await api.setTarget(event.target.value);
     config.target = event.target.value;
-    $('target-label').textContent = config.languages[config.target];
-    updateSwapState();
-    toast('New captions will be translated into ' + config.languages[config.target] + '.');
+    config.twoWay = isTwoWayActive(config.source, config.target, config.twoWay);
+    refreshConfig();
+    toast(isTwoWayActive()
+      ? `Auto two-way: ${config.languages[config.source]} ↔ ${config.languages[config.target]}.`
+      : 'New captions will be translated into ' + config.languages[config.target] + '.');
   } catch (error) {
     event.target.value = config.target;
+    toast(error.message, true);
+  }
+});
+
+$('two-way-button')?.addEventListener('click', async () => {
+  if (!config || config.source === 'auto' || config.source === config.target) return;
+  const nextTwoWay = !isTwoWayActive();
+  try {
+    const updated = await api.setTwoWay(nextTwoWay);
+    config.source = updated.source;
+    config.target = updated.target;
+    config.twoWay = updated.twoWay;
+    refreshConfig();
+    toast(config.twoWay
+      ? `Auto two-way on: ${config.languages[config.source]} ↔ ${config.languages[config.target]}.`
+      : `Auto two-way off: ${config.languages[config.source]} → ${config.languages[config.target]}.`);
+  } catch (error) {
     toast(error.message, true);
   }
 });
@@ -2076,11 +2149,13 @@ $('swap-languages').addEventListener('click', async () => {
   const nextSource = config.target;
   const nextTarget = config.source;
   try {
-    const updated = await api.setLanguages({ source: nextSource, target: nextTarget });
+    const updated = await api.setLanguages({ source: nextSource, target: nextTarget, twoWay: Boolean(config.twoWay) });
     config.source = updated.source;
     config.target = updated.target;
+    if (updated.twoWay !== undefined) config.twoWay = updated.twoWay;
     refreshConfig();
-    toast(`Swapped: ${config.languages[config.source]} → ${config.languages[config.target]}.`);
+    const arrow = isTwoWayActive() ? '↔' : '→';
+    toast(`Swapped: ${config.languages[config.source]} ${arrow} ${config.languages[config.target]}.`);
   } catch (error) {
     toast(error.message, true);
   }
@@ -2139,16 +2214,20 @@ $('follow-button').addEventListener('click', () => {
   }, { passive: true });
 })();
 $('new-session').addEventListener('click', startNewConversationFlow);
+$('new-source-language').addEventListener('change', syncNewTwoWayCheckbox);
+$('new-target-language').addEventListener('change', syncNewTwoWayCheckbox);
 $('cancel-new').addEventListener('click', () => $('new-dialog').close());
 $('confirm-new').addEventListener('click', async () => {
   const nextSource = $('new-source-language').value;
   const nextTarget = $('new-target-language').value;
+  const nextTwoWay = Boolean($('new-two-way')?.checked && nextSource !== 'auto' && nextSource !== nextTarget);
   $('new-dialog').close();
-  if (nextSource !== config.source || nextTarget !== config.target) {
+  if (nextSource !== config.source || nextTarget !== config.target || Boolean(config.twoWay) !== nextTwoWay) {
     try {
-      const updated = await api.setLanguages({ source: nextSource, target: nextTarget });
+      const updated = await api.setLanguages({ source: nextSource, target: nextTarget, twoWay: nextTwoWay });
       config.source = updated.source;
       config.target = updated.target;
+      if (updated.twoWay !== undefined) config.twoWay = updated.twoWay;
       refreshConfig();
     } catch (error) {
       toast(error.message, true);
